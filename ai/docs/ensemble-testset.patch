@@ -1,0 +1,92 @@
+diff -ru a/ai/diag/policy_testset.py b/ai/diag/policy_testset.py
+--- a/ai/diag/policy_testset.py	2026-11-22 16:08:35.372737100 +0800
++++ b/ai/diag/policy_testset.py	2026-11-22 16:08:08.059935100 +0800
+@@ -1,5 +1,6 @@
+ """Scores networks' policy heads on held-out self-play records (2026-11-20, entity policy head).
+ python -I policy_testset.py <ai dir> <data dir>[;<data dir>...] <weights.json> [<weights.json> ...]
++A weights argument "a.json+b.json[@w]" scores the two-network average (w on a, default 0.5).
+ 
+ For every recorded search position (value-only samples skipped): cross-entropy of the network's
+ policy against the search's visit shares, the same minus the target's entropy (KL), and whether the
+@@ -29,21 +30,31 @@
+ 
+ 
+ def score(path):
+-    m, _ = netlib.load(path, dev)
+-    m.eval()
++    # "a.json+b.json[@w]": ensemble, log(w * p_a + (1 - w) * p_b) over the legal steps (default w 0.5)
++    spec, _, w = path.partition("@")
++    models = [netlib.load(x, dev)[0].eval() for x in spec.split("+")]
++    w = float(w) if w else 0.5
+     ce, kl, top = [], [], []
+     with torch.no_grad():
+         for i in range(0, len(pol), 2048):
+             idx = torch.from_numpy(pol[i : i + 2048]).to(dev)
+-            plog, _, _ = m(torch.from_numpy(r.obs[pol[i : i + 2048]].astype(np.float32)).to(dev))
++            x = torch.from_numpy(r.obs[pol[i : i + 2048]].astype(np.float32)).to(dev)
+             L = n_legal[idx]
+             ar = torch.arange(int(L.max()), device=dev)
+             mask = ar[None, :] < L[:, None]
+             pos = torch.where(mask, start[idx, None] + ar[None, :], torch.zeros_like(mask, dtype=torch.long))
+             tok = tokens[pos]
+-            padded = torch.cat([plog.float(), torch.zeros_like(plog[:, :1]).float()], 1)
+-            step = padded.gather(1, tok.flatten(1)).view(tok.shape).sum(-1).masked_fill(~mask, -1e9)
+-            logp = F.log_softmax(step, 1)
++            lps = []
++            for m in models:
++                plog, _, _ = m(x)
++                padded = torch.cat([plog.float(), torch.zeros_like(plog[:, :1]).float()], 1)
++                step = padded.gather(1, tok.flatten(1)).view(tok.shape).sum(-1).masked_fill(~mask, -1e9)
++                lps.append(F.log_softmax(step, 1))
++            if len(lps) == 1:
++                logp = lps[0]
++            else:
++                logp = torch.logaddexp(lps[0] + np.log(w), lps[1] + np.log(1 - w))
++                step = logp.masked_fill(~mask, -1e9)
+             target = torch.where(mask, policy[pos], torch.zeros((), device=dev))
+             lp = -(target * logp).sum(1)
+             ent = -(target * torch.log(target.clamp_min(1e-12))).sum(1)
+diff -ru a/ai/diag/value_testset.py b/ai/diag/value_testset.py
+--- a/ai/diag/value_testset.py	2026-11-22 16:08:35.370737800 +0800
++++ b/ai/diag/value_testset.py	2026-11-22 16:08:08.056931500 +0800
+@@ -1,5 +1,6 @@
+ """Scores networks' value heads on a fixed value test set (valuediag output with "obs").
+ python -I value_testset.py <ai dir> <testset.jsonl> <weights.json> [<weights.json> ...]
++A weights argument "a.json+b.json[@w]" scores the two-network average (w on a, default 0.5).
+ 
+ Truth per position: qhat = mean mover's share of 32 continuations (see value_headroom.py). For each
+ network: excess RMSE / R^2 / bias of its value against qhat, the margin head likewise, and by stage.
+@@ -39,7 +40,7 @@
+ print(f"{n} positions x {K.min()} continuations, observation {rows[0]['obsHash']} ({obs.shape[1]} inputs)")
+ 
+ 
+-def predict(path):
++def predict_one(path):
+     model, meta = netlib.load(path, dev)
+     model.eval()
+     if model.obs_size != obs.shape[1]:
+@@ -48,11 +49,22 @@
+     with torch.no_grad():
+         for i in range(0, n, 2048):
+             pol, vlog, aux = model(torch.from_numpy(obs[i : i + 2048]).to(dev))
+-            v.append(F.softmax(vlog, 1)[:, 0].cpu().numpy())
+-            a.append(aux[:, 0].cpu().numpy() * 20)
++            v.append(F.softmax(vlog.float(), 1)[:, 0].cpu().numpy())
++            a.append(aux[:, 0].float().cpu().numpy() * 20)
+     return np.concatenate(v), np.concatenate(a)
+ 
+ 
++def predict(path):
++    # "a.json+b.json[@w]": ensemble, w * a + (1 - w) * b on win probability and margin (default w 0.5)
++    spec, _, w = path.partition("@")
++    parts = spec.split("+")
++    if len(parts) == 1:
++        return predict_one(spec)
++    w = float(w) if w else 0.5
++    (va, aa), (vb, ab) = predict_one(parts[0]), predict_one(parts[1])
++    return w * va + (1 - w) * vb, w * aa + (1 - w) * ab
++
++
+ def summary(pred, truth, nz, ix=None):
+     ix = np.arange(n) if ix is None else ix
+     def one(j):

@@ -1,0 +1,281 @@
+diff --git a/ai/loop.py b/ai/loop.py
+index 084ca0a..b6f55d6 100644
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -82,6 +82,8 @@ def main():
+     ap.add_argument("--noise", type=float, default=10)
+     ap.add_argument("--c", type=float, help="PUCT exploration constant of every network agent (engine default 1.25)")
+     ap.add_argument("--score", type=float, help="score utility weight of every network agent (engine default 0)")
++    ap.add_argument("--az-extra", default="", help='appended to every network agent spec, e.g. ",gumbel=16,rescale=0"')
++    ap.add_argument("--selfplay-extra", default="", help='appended to the self-play agents only, e.g. ",gnoise=1"')
+     ap.add_argument("--temp-moves", type=int, default=20)
+     ap.add_argument("--window", type=int, default=6)
+     ap.add_argument("--prior-data", nargs="*", default=[],
+@@ -123,7 +125,7 @@ def main():
+     w = lambda it: run / "weights" / f"it{it:03d}.json"
+     data = lambda it: run / "data" / f"it{it:03d}"
+     az = lambda weights, sims, extra="": (f"az:w={weights},sims={sims}{extra}" + (f",c={args.c}" if args.c is not None else "")
+-                                          + (f",score={args.score}" if args.score is not None else ""))
++                                          + (f",score={args.score}" if args.score is not None else "") + args.az_extra)
+ 
+     def arena(cand, opp, games, seed, tag):
+         out = r.sh(
+@@ -153,8 +155,8 @@ def main():
+     for it in range(args.iters):
+         # 1. data
+         if it > 0 and not (data(it) / "meta.json").exists():
+-            full = az(w(it - 1), args.full_sims, f",noise={args.noise}")
+-            fast = az(w(it - 1), args.fast_sims)
++            full = az(w(it - 1), args.full_sims, f",noise={args.noise}{args.selfplay_extra}")
++            fast = az(w(it - 1), args.fast_sims, args.selfplay_extra)
+             # league: iteration 0, recent past champions and the baseline, so the network keeps
+             # beating other styles and not only itself
+             past = [i for i in promoted if i < it - 1][-args.league_size :]
+diff --git a/engine/src/ai/az.ts b/engine/src/ai/az.ts
+index c23a77b..84e0a6c 100644
+--- a/engine/src/ai/az.ts
++++ b/engine/src/ai/az.ts
+@@ -72,9 +72,33 @@ export interface AzOptions {
+ 	// score utility: a seat's value is its win share plus this times its expected
+ 	// (final VP - average VP) / 20, so the search also plays for points (0: shares only)
+ 	score: number;
++	// Gumbel root (Danihelka et al. 2022, "Policy improvement by planning with Gumbel"):
++	// the root considers at most this many steps, chosen by sequential halving, and reports
++	// softmax(logits + sigma(completed Q)) as its policy instead of visit shares (0: PUCT root)
++	gumbel: number;
++	// sample Gumbel noise at the root (self-play exploration; 0 = deterministic)
++	gumbelNoise: number;
++	// sigma(q) = (cVisit + max visits) * cScale * q, q rescaled to [0, 1] over the root steps
++	// when rescale is 1 (as in mctx; it stretches 4-player win-share gaps of ~0.01, noise
++	// included, to the full range), the plain win share otherwise
++	cVisit: number;
++	cScale: number;
++	rescale: number;
+ }
+ 
+-export const AZ_DEFAULTS: AzOptions = { sims: 200, c: 1.25, noiseAlpha: 0, noiseFrac: 0.25, fpu: 0.1, score: 0 };
++export const AZ_DEFAULTS: AzOptions = {
++	sims: 200,
++	c: 1.25,
++	noiseAlpha: 0,
++	noiseFrac: 0.25,
++	fpu: 0.1,
++	score: 0,
++	gumbel: 0,
++	gumbelNoise: 0,
++	cVisit: 50,
++	cScale: 1,
++	rescale: 1,
++};
+ 
+ // An edge stands for a step up to interchangeable cards: in another redraw the same edge
+ // may be played with a different card of the same class, so the step to apply always
+@@ -177,6 +201,63 @@ function select(node: TreeNode, edges: Edge[], prior: number[], mover: number, o
+ 	return best;
+ }
+ 
++// Sequential halving over `m` considered steps with `n` simulations: entry k is the visit
++// count a step must have to be chosen by simulation k (as in DeepMind's mctx library).
++function consideredVisits(m: number, n: number): number[] {
++	if (m <= 1) {
++		return Array.from({ length: n }, (_, k) => k);
++	}
++	const log2m = Math.ceil(Math.log2(m));
++	const seq: number[] = [];
++	const visits = new Array<number>(m).fill(0);
++	let considered = m;
++	while (seq.length < n) {
++		const extra = Math.max(1, Math.floor(n / (log2m * considered)));
++		for (let r = 0; r < extra; r++) {
++			seq.push(...visits.slice(0, considered));
++			for (let i = 0; i < considered; i++) {
++				visits[i] = (visits[i] as number) + 1;
++			}
++		}
++		considered = Math.max(2, Math.floor(considered / 2));
++	}
++	return seq.slice(0, n);
++}
++
++// sigma(completed Q) per root step: visited steps keep their mean value for `me`, the
++// others get the mixed value (the network's estimate blended with the prior-weighted mean
++// of the visited steps); rescaled to [0, 1] over the steps, then scaled by the visits.
++function sigmaCompletedQ(root: TreeNode, edges: Edge[], prior: number[], me: number, opt: AzOptions): number[] {
++	const q = (e: Edge) => ((e.w[me] as number) + opt.score * (e.a[me] as number)) / e.n;
++	let sumN = 0;
++	let maxN = 0;
++	let pw = 0;
++	let pq = 0;
++	edges.forEach((e, i) => {
++		sumN += e.n;
++		maxN = Math.max(maxN, e.n);
++		if (e.n > 0) {
++			pw += prior[i] as number;
++			pq += (prior[i] as number) * q(e);
++		}
++	});
++	const raw = (root.value[me] as number) + opt.score * (root.aux[me] as number);
++	const mixed = pw > 0 ? (raw + (sumN * pq) / pw) / (sumN + 1) : raw;
++	const completed = edges.map((e) => (e.n > 0 ? q(e) : mixed));
++	const scale = (opt.cVisit + maxN) * opt.cScale;
++	if (!opt.rescale) {
++		// win shares are already in [0, 1]: a step's lead counts by its size
++		return completed.map((v) => scale * v);
++	}
++	const lo = Math.min(...completed);
++	const hi = Math.max(...completed);
++	return completed.map((v) => (scale * (v - lo)) / Math.max(hi - lo, 1e-8));
++}
++
++function gumbelSample(rng: RngState): number {
++	return -Math.log(-Math.log(uniform(rng)));
++}
++
+ // The search as a generator: it yields each state it needs evaluated and is resumed with
+ // that state's Evaluation, so a driver can evaluate the states of many searches in one
+ // batch. A yielded state is only valid until the generator is resumed.
+@@ -191,7 +272,31 @@ export function* azSearchSteps(s: GameState, opt: AzOptions, rng: RngState): Gen
+ 	// the searcher's own legal steps do not depend on hidden information
+ 	const rootEdges = root.legalEdges(rootSteps, seats);
+ 	let rootPrior = priors(rootEdges);
+-	if (opt.noiseAlpha > 0) {
++	const gumbel = opt.gumbel > 0;
++	// Gumbel root: log-prior plus noise ranks the steps; Dirichlet noise is not used
++	const logPrior = rootPrior.map((p) => Math.log(Math.max(p, 1e-30)));
++	const noise = gumbel ? rootEdges.map(() => (opt.gumbelNoise > 0 ? gumbelSample(rng) : 0)) : [];
++	const schedule = gumbel ? consideredVisits(Math.min(opt.gumbel, rootEdges.length), opt.sims) : [];
++	// the best step by noise + log-prior + sigma among those with `considered` visits (any
++	// step when no step has exactly that many)
++	const gumbelScore = (considered: number): number => {
++		const sigma = sigmaCompletedQ(root, rootEdges, rootPrior, me, opt);
++		const pick = (only: boolean) => {
++			let best = -1;
++			let bestScore = -Infinity;
++			rootEdges.forEach((e, i) => {
++				const sc = (noise[i] as number) + (logPrior[i] as number) + (sigma[i] as number);
++				if ((!only || e.n === considered) && sc > bestScore) {
++					bestScore = sc;
++					best = i;
++				}
++			});
++			return best;
++		};
++		const i = pick(true);
++		return i >= 0 ? i : pick(false);
++	};
++	if (!gumbel && opt.noiseAlpha > 0) {
+ 		const g = rootEdges.map(() => gamma(rng, opt.noiseAlpha / rootEdges.length));
+ 		const z = g.reduce((a, b) => a + b, 0) || 1;
+ 		rootPrior = rootPrior.map((p, i) => (1 - opt.noiseFrac) * p + (opt.noiseFrac * (g[i] as number)) / z);
+@@ -209,7 +314,7 @@ export function* azSearchSteps(s: GameState, opt: AzOptions, rng: RngState): Gen
+ 			const isRoot = node === root;
+ 			const steps = isRoot ? rootSteps : legalSteps(d);
+ 			const edges = isRoot ? rootEdges : node.legalEdges(steps, seats);
+-			const i = select(node, edges, isRoot ? rootPrior : priors(edges), toMove(d), opt);
++			const i = isRoot && gumbel ? gumbelScore(schedule[sim] as number) : select(node, edges, isRoot ? rootPrior : priors(edges), toMove(d), opt);
+ 			const e = edges[i] as Edge;
+ 			path.push(e);
+ 			nodes.push(node);
+@@ -253,6 +358,18 @@ export function* azSearchSteps(s: GameState, opt: AzOptions, rng: RngState): Gen
+ 			rootValue[q] = (rootValue[q] as number) + (e.w[q] as number) / Math.max(1, root.n);
+ 		}
+ 	}
++	if (gumbel) {
++		// play the most visited step that ranks best; report the improved policy
++		// softmax(logits + sigma(completed Q)) in place of the visit counts
++		const maxN = Math.max(...rootEdges.map((e) => e.n));
++		const chosen = gumbelScore(maxN);
++		const sigma = sigmaCompletedQ(root, rootEdges, rootPrior, me, opt);
++		const z = logPrior.map((l, i) => l + (sigma[i] as number));
++		const top = Math.max(...z);
++		const w = z.map((x) => Math.exp(x - top));
++		const sum = w.reduce((a, b) => a + b, 0);
++		return { steps: rootSteps, visits: w.map((x) => x / sum), step: rootSteps[chosen] as Step, rootValue };
++	}
+ 	return { steps: rootSteps, visits: rootEdges.map((e) => e.n), step: rootSteps[best] as Step, rootValue };
+ }
+ 
+diff --git a/engine/tools/_gumbel-check.ts b/engine/tools/_gumbel-check.ts
+new file mode 100644
+index 0000000..b51c7fc
+--- /dev/null
++++ b/engine/tools/_gumbel-check.ts
+@@ -0,0 +1,53 @@
++// Gumbel root vs PUCT root on positions from self-play-like games: how far each search's
++// policy moves from the network's prior, and how the root visits are spread.
++// node tools/_gumbel-check.ts <weights.json> [sims] [cscale] [rescale]
++import { AZ_DEFAULTS, azSearch, netEvaluator } from "../src/ai/az.ts";
++import { flatTokens } from "../src/encoding.ts";
++import { type GameState, type Step, applyStep, legalSteps, newGame } from "../src/game.ts";
++import { nextU32, seedRng } from "../src/rng.ts";
++import { netFor } from "./agents.ts";
++
++const [w, simsArg, scaleArg, rescaleArg] = process.argv.slice(2) as [string, string?, string?, string?];
++const sims = Number(simsArg ?? 200);
++const ev = netEvaluator(netFor(w));
++const rng = seedRng(4);
++const states: GameState[] = [];
++for (let g = 0; states.length < 40; g++) {
++	const s = newGame(4, 4000 + g);
++	let k = 0;
++	while (!s.over) {
++		const l = legalSteps(s);
++		applyStep(s, l[nextU32(rng) % l.length] as Step);
++		if (!s.over && legalSteps(s).length >= 8 && ++k % 25 === 0) {
++			states.push(structuredClone(s));
++		}
++	}
++}
++const kl = (p: number[], q: number[]) => p.reduce((a, x, i) => (x > 0 ? a + x * Math.log(x / Math.max(q[i] as number, 1e-12)) : a), 0);
++const sum = { puctKL: 0, gumbelKL: 0, agree: 0, puctTop: 0, gumbelTop: 0, legal: 0 };
++for (const s of states) {
++	const steps = legalSteps(s);
++	const e = ev(s);
++	const logits = steps.map((st) => flatTokens(st).reduce((a, f) => a + (e.policy[f] as number), 0));
++	const m = Math.max(...logits);
++	const pz = logits.map((l) => Math.exp(l - m));
++	const prior = pz.map((x) => x / pz.reduce((a, b) => a + b, 0));
++	const puct = azSearch(s, ev, { ...AZ_DEFAULTS, sims, c: 0.5 }, seedRng(1));
++	const gum = azSearch(s, ev, { ...AZ_DEFAULTS, sims, c: 0.5, gumbel: 16, cScale: Number(scaleArg ?? 1), rescale: Number(rescaleArg ?? 1) }, seedRng(1));
++	const pt = puct.visits.reduce((a, b) => a + b, 0);
++	const pp = puct.visits.map((v) => v / pt);
++	sum.puctKL += kl(pp, prior);
++	sum.gumbelKL += kl(gum.visits, prior);
++	sum.agree += puct.step === gum.step || JSON.stringify(puct.step) === JSON.stringify(gum.step) ? 1 : 0;
++	sum.puctTop += Math.max(...pp);
++	sum.gumbelTop += Math.max(...gum.visits);
++	sum.legal += steps.length;
++}
++const n = states.length;
++console.log({
++	positions: n,
++	avgLegal: +(sum.legal / n).toFixed(1),
++	klFromPrior: { puct: +(sum.puctKL / n).toFixed(3), gumbel: +(sum.gumbelKL / n).toFixed(3) },
++	topShare: { puct: +(sum.puctTop / n).toFixed(3), gumbel: +(sum.gumbelTop / n).toFixed(3) },
++	sameMove: +(sum.agree / n).toFixed(2),
++});
+diff --git a/engine/tools/agents.ts b/engine/tools/agents.ts
+index b31c2f1..dd60c22 100644
+--- a/engine/tools/agents.ts
++++ b/engine/tools/agents.ts
+@@ -1,6 +1,7 @@
+ // Agents for the Node tools: everything in src/ai/registry.ts plus the network agents,
+ // whose weights are read from disk (once per thread).
+-//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0]
++//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0,
++//       gumbel=16,gnoise=1,cvisit=50,cscale=1,rescale=1]   (gumbel=0: PUCT root; see AzOptions)
+ //   az-policy:w=<weights.json>   (the network's prior alone, no search)
+ 
+ import { readFileSync } from "node:fs";
+@@ -58,6 +59,11 @@ export function azSpec(spec: string): { w: string; opt: AzOptions } | null {
+ 			noiseFrac: opts.noiseFrac ?? AZ_DEFAULTS.noiseFrac,
+ 			fpu: opts.fpu ?? AZ_DEFAULTS.fpu,
+ 			score: opts.score ?? AZ_DEFAULTS.score,
++			gumbel: opts.gumbel ?? AZ_DEFAULTS.gumbel,
++			gumbelNoise: opts.gnoise ?? AZ_DEFAULTS.gumbelNoise,
++			cVisit: opts.cvisit ?? AZ_DEFAULTS.cVisit,
++			cScale: opts.cscale ?? AZ_DEFAULTS.cScale,
++			rescale: opts.rescale ?? AZ_DEFAULTS.rescale,
+ 		},
+ 	};
+ }

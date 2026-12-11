@@ -1,0 +1,1304 @@
+diff --git a/ai/infer_server.py b/ai/infer_server.py
+new file mode 100644
+index 0000000..5f9eb13
+--- /dev/null
++++ b/ai/infer_server.py
+@@ -0,0 +1,136 @@
++"""Network inference on the GPU for the engine's self-play workers (engine/tools/gpu.ts).
++
++Each worker thread keeps one TCP connection. Frames are a little-endian u32 byte length
++followed by the payload:
++    hello     client: JSON {"nets": [weights.json, ...]}      server: JSON {"ok": true, ...}
++    evaluate  client: u32 net index, u32 count, f16 obs [count * obsSize]
++              server: u32 count, f32 policy logits [count * policySize], f32 value logits [count * 4]
++Requests of all connections that wait at the same time are evaluated in one batch per
++network; each connection's answers come back in the order of its requests.
++Prints "ready <port>" once it listens. Usage: python infer_server.py [--port 0] [--half]
++"""
++
++import argparse
++import json
++import queue
++import socket
++import struct
++import sys
++import threading
++
++import numpy as np
++import torch
++
++import net as netlib
++
++
++def recv_exact(conn, n):
++    buf = bytearray(n)
++    view = memoryview(buf)
++    got = 0
++    while got < n:
++        k = conn.recv_into(view[got:], n - got)
++        if k == 0:
++            raise ConnectionError("closed")
++        got += k
++    return buf
++
++
++def recv_frame(conn):
++    (n,) = struct.unpack("<I", recv_exact(conn, 4))
++    return recv_exact(conn, n)
++
++
++def send_frame(conn, *parts):
++    conn.sendall(struct.pack("<I", sum(len(p) for p in parts)) + b"".join(parts))
++
++
++class Server:
++    def __init__(self, half):
++        self.device = "cuda" if torch.cuda.is_available() else "cpu"
++        self.half = half and self.device == "cuda"
++        self.models = {}
++        self.lock = threading.Lock()
++        self.jobs = queue.Queue()
++
++    def model(self, path):
++        with self.lock:
++            if path not in self.models:
++                m, payload = netlib.load(path, self.device)
++                m.eval()
++                if self.half:
++                    m.half()
++                self.models[path] = (m, payload["inputSize"])
++            return self.models[path]
++
++    def serve(self, conn):
++        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        try:
++            hello = json.loads(recv_frame(conn))
++            models = [self.model(p) for p in hello["nets"]]
++            send_frame(conn, json.dumps({"ok": True, "device": self.device, "half": self.half}).encode())
++            while True:
++                frame = recv_frame(conn)
++                net, count = struct.unpack_from("<II", frame)
++                m, size = models[net]
++                obs = np.frombuffer(frame, dtype="<f2", count=count * size, offset=8).reshape(count, size)
++                self.jobs.put((conn, m, obs))
++        except ConnectionError:
++            pass
++        except Exception as e:  # report and drop this connection only
++            print(f"connection error: {e!r}", file=sys.stderr, flush=True)
++        finally:
++            conn.close()
++
++    def gpu_loop(self):
++        while True:
++            jobs = [self.jobs.get()]
++            while True:
++                try:
++                    jobs.append(self.jobs.get_nowait())
++                except queue.Empty:
++                    break
++            groups = {}
++            for j in jobs:
++                groups.setdefault(id(j[1]), []).append(j)
++            answers = {}
++            with torch.inference_mode():
++                for group in groups.values():
++                    m = group[0][1]
++                    x = torch.from_numpy(np.concatenate([j[2] for j in group])).to(self.device, non_blocking=True)
++                    x = x if self.half else x.float()
++                    policy, value, _ = m(x)
++                    policy = policy.float().cpu().numpy()
++                    value = value.float().cpu().numpy()
++                    at = 0
++                    for j in group:
++                        n = len(j[2])
++                        answers[id(j)] = (policy[at : at + n], value[at : at + n])
++                        at += n
++            # in queue order, so each connection gets its answers in request order
++            for j in jobs:
++                p, v = answers[id(j)]
++                try:
++                    send_frame(j[0], struct.pack("<I", len(p)), p.astype("<f4").tobytes(), v.astype("<f4").tobytes())
++                except OSError:
++                    pass
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--port", type=int, default=0)
++    ap.add_argument("--half", action="store_true", help="fp16 weights and activations")
++    args = ap.parse_args()
++    server = Server(args.half)
++    threading.Thread(target=server.gpu_loop, daemon=True).start()
++    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++    sock.bind(("127.0.0.1", args.port))
++    sock.listen(64)
++    print(f"ready {sock.getsockname()[1]} on {server.device}", flush=True)
++    while True:
++        conn, _ = sock.accept()
++        threading.Thread(target=server.serve, args=(conn,), daemon=True).start()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/ai/loop.py b/ai/loop.py
+index 0c27c30..d0a28ee 100644
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -3,8 +3,10 @@
+     iteration 0:  supervised warm-up on heuristic-mcts games (--warmup DIR)
+     iteration k:  self-play with the latest network -> train on the last --window data sets
+                   -> engine/PyTorch parity check -> promotion arena against the champion
+-                  (1 seat vs 3; promoted only if share - 95% CI > 25%)
+-    every 5:      arena against heuristic-mcts (3 seats)
++                  (1 seat vs 3; promoted only if share - 95% CI > 25%), with --gate only
++    every 5:      arena against heuristic-mcts (3 seats); without --gate also against the
++                  fixed --anchors, which is the progress curve (self-play always uses the
++                  latest network either way, so the gate only cost time)
+ 
+ Resumable: every step leaves its output on disk (data/itNNN/meta.json, weights/itNNN.json,
+ evals.jsonl, champions.jsonl) and is skipped on restart. Seeds are fixed per iteration.
+@@ -12,6 +14,7 @@ Usage: python loop.py [--run runs/main] [--iters 40] [--quick]
+ """
+ 
+ import argparse
++import atexit
+ import json
+ import os
+ import shutil
+@@ -70,20 +73,36 @@ def main():
+     ap.add_argument("--iters", type=int, default=40)
+     ap.add_argument("--warmup", default=str(AI / "runs" / "warmup" / "data"))
+     ap.add_argument("--warmup-epochs", type=float, default=4)
++    ap.add_argument("--init-weights", help="start from these weights as iteration 0 instead of the warm-up "
++                    "(e.g. after a rules change: the old self-play data is not reused)")
+     ap.add_argument("--games", type=int, default=1000)
+     ap.add_argument("--full-sims", type=int, default=200)
+     ap.add_argument("--fast-sims", type=int, default=50)
+     ap.add_argument("--full-prob", type=float, default=0.25)
+     ap.add_argument("--noise", type=float, default=10)
++    ap.add_argument("--c", type=float, help="PUCT exploration constant of every network agent (engine default 1.25)")
+     ap.add_argument("--temp-moves", type=int, default=20)
+     ap.add_argument("--window", type=int, default=6)
++    ap.add_argument("--prior-data", nargs="*", default=[],
++                    help="older self-play data sets (same rules) that fill the window until there is enough own data")
++    ap.add_argument("--league-prob", type=float, default=0.3,
++                    help="share of self-play games where 1-2 seats are past champions or heuristic-mcts")
++    ap.add_argument("--league-sims", type=int, default=100)
++    ap.add_argument("--league-size", type=int, default=3, help="past champions in the league (besides it0)")
++    ap.add_argument("--league-baseline", default="mcts:sims=100")
+     ap.add_argument("--epochs", type=float, default=2)
+     ap.add_argument("--hidden", type=int, default=256)
+     ap.add_argument("--blocks", type=int, default=3)
+     ap.add_argument("--eval-games", type=int, default=300)
+     ap.add_argument("--eval-sims", type=int, default=200)
+     ap.add_argument("--baseline", default="mcts:sims=200")
++    ap.add_argument("--gate", action="store_true", help="promotion arena against the champion every iteration")
++    ap.add_argument("--anchors", nargs="*", default=[], help="fixed opponents (agent specs) for the progress curve")
++    ap.add_argument("--eval-every", type=int, default=5)
++    ap.add_argument("--league-every", type=int, default=5, help="without --gate: every n-th iteration joins the league")
+     ap.add_argument("--threads", type=int, default=os.cpu_count())
++    ap.add_argument("--gpu", action="store_true", help="self-play evaluates the networks in batches on the GPU (infer_server.py)")
++    ap.add_argument("--parallel", type=int, default=64, help="with --gpu: games played side by side per thread")
+     ap.add_argument("--quick", action="store_true", help="tiny settings to check the whole loop end to end")
+     args = ap.parse_args()
+     if args.quick:
+@@ -101,18 +120,30 @@ def main():
+     py = sys.executable
+     w = lambda it: run / "weights" / f"it{it:03d}.json"
+     data = lambda it: run / "data" / f"it{it:03d}"
+-    az = lambda weights, sims, extra="": f"az:w={weights},sims={sims}{extra}"
++    az = lambda weights, sims, extra="": f"az:w={weights},sims={sims}{extra}" + (f",c={args.c}" if args.c is not None else "")
+ 
+     def arena(cand, opp, games, seed, tag):
+         out = r.sh(
+             [NODE, "tools/arena.ts", "--candidate", cand, "--opponents", opp, "--games", games,
+-             "--threads", args.threads, "--seed", seed, "--tag", f"{run.name}-{tag}"],
++             "--threads", args.threads, "--seed", seed, "--tag", f"{run.name}-{tag}", *gpu],
+             ENGINE,
+         )
+         return json.loads(out[out.index("{") :])
+ 
++    gpu = []
++    if args.gpu:
++        server = subprocess.Popen([py, AI / "infer_server.py"], cwd=AI, stdout=subprocess.PIPE, text=True)
++        atexit.register(server.kill)
++        ready = server.stdout.readline().split()
++        if not ready or ready[0] != "ready":
++            raise SystemExit("inference server did not start")
++        gpu = ["--gpu", ready[1], "--parallel", args.parallel]
++        r.note(f"inference server: {' '.join(ready)}")
++
+     champions = read_jsonl(champ_file)
+     promoted = [c["iter"] for c in champions if c["promoted"]]
++    if not args.gate:
++        promoted = [c["iter"] for c in champions if c["iter"] % args.league_every == 0 or c["iter"] == 0]
+     champion = promoted[-1] if promoted else None
+     r.note(f"start: run {run}, champion {champion}")
+ 
+@@ -121,24 +152,36 @@ def main():
+         if it > 0 and not (data(it) / "meta.json").exists():
+             full = az(w(it - 1), args.full_sims, f",noise={args.noise}")
+             fast = az(w(it - 1), args.fast_sims)
++            # league: iteration 0, recent past champions and the baseline, so the network keeps
++            # beating other styles and not only itself
++            past = [i for i in promoted if i < it - 1][-args.league_size :]
++            league = [az(w(i), args.league_sims) for i in sorted({0, *past})] + [args.league_baseline]
+             r.sh(
+                 [NODE, "tools/selfplay.ts", "--agent", full, "--fast-agent", fast, "--full-prob", args.full_prob,
++                 "--league", ";".join(league), "--league-prob", args.league_prob,
+                  "--temp-moves", args.temp_moves, "--games", args.games, "--seed", 1000 + it,
+-                 "--threads", args.threads, "--out", data(it)],
++                 "--threads", args.threads, "--out", data(it), *gpu],
+                 ENGINE,
+             )
+         # 2. train
+         if not w(it).exists():
+-            if it == 0:
++            if it == 0 and args.init_weights:
++                shutil.copy(args.init_weights, w(it))
++                shutil.copy(w(it), run / "weights" / "latest.json")
++                r.note(f"it0 = {args.init_weights}")
++                cmd = None
++            elif it == 0:
+                 cmd = [py, AI / "train.py", "--data", args.warmup, "--epochs", args.warmup_epochs]
+             else:
+-                own = [data(i) for i in range(1, it + 1)][-args.window :]
+-                window = ([args.warmup] if it < args.window // 2 else []) + [str(d) for d in own]
++                own = [str(data(i)) for i in range(1, it + 1)][-args.window :]
++                mix_warmup = not args.init_weights and it < args.window // 2
++                window = ([args.warmup] if mix_warmup else []) + args.prior_data[max(0, len(args.prior_data) - args.window + len(own)) :] + own
+                 cmd = [py, AI / "train.py", "--data", *window, "--epochs", args.epochs, "--init", w(it - 1)]
+-            cmd += ["--out", w(it), "--hidden", args.hidden, "--blocks", args.blocks, "--seed", it,
+-                    "--metrics", run / "weights" / f"it{it:03d}.metrics.json"]
+-            r.sh(cmd, AI)
+-            shutil.copy(w(it), run / "weights" / "latest.json")
++            if cmd:
++                cmd += ["--out", w(it), "--hidden", args.hidden, "--blocks", args.blocks, "--seed", it,
++                        "--metrics", run / "weights" / f"it{it:03d}.metrics.json"]
++                r.sh(cmd, AI)
++                shutil.copy(w(it), run / "weights" / "latest.json")
+         if any(c["iter"] == it for c in read_jsonl(champ_file)):
+             continue
+         # 3. parity between the engine's inference and PyTorch
+@@ -147,11 +190,19 @@ def main():
+         if not p["ok"]:
+             raise SystemExit(f"parity check failed: {p}")
+         # 4. baseline arena (every 5 iterations and at the end)
+-        if it % 5 == 0 or it == args.iters - 1:
+-            res = arena(az(w(it), args.eval_sims), args.baseline, args.eval_games, 9000, f"it{it:03d}-vs-baseline")
+-            append_jsonl(evals_file, {"iter": it, "opponent": args.baseline, "share": res["share"], "ci95": res["ci95"],
+-                                      "vp": res["candidateVp"], "oppVp": res["opponentVp"], "msPerDecision": res["msPerDecision"]})
+-            r.note(f"it{it} vs {args.baseline}: {res['share']:.3f} ± {res['ci95']:.3f}")
++        if it % args.eval_every == 0 or it == args.iters - 1:
++            for k, opp in enumerate([args.baseline] + ([] if args.gate else args.anchors)):
++                res = arena(az(w(it), args.eval_sims), opp, args.eval_games, 9000 + k, f"it{it:03d}-vs-{'baseline' if k == 0 else f'anchor{k}'}")
++                append_jsonl(evals_file, {"iter": it, "opponent": opp, "share": res["share"], "ci95": res["ci95"],
++                                          "vp": res["candidateVp"], "oppVp": res["opponentVp"], "msPerDecision": res["msPerDecision"]})
++                r.note(f"it{it} vs {opp}: {res['share']:.3f} ± {res['ci95']:.3f}")
++        if not args.gate:
++            append_jsonl(champ_file, {"iter": it, "promoted": True, "previous": champion, "share": None, "ci95": None})
++            champion = it
++            if it % args.league_every == 0:
++                promoted.append(it)
++            shutil.copy(w(it), run / "weights" / "champion.json")
++            continue
+         # 5. promotion arena against the champion
+         if champion is None:
+             ok, res = True, None
+@@ -164,6 +215,7 @@ def main():
+         append_jsonl(champ_file, {"iter": it, "promoted": ok, "previous": champion, "share": res and res["share"], "ci95": res and res["ci95"]})
+         if ok:
+             champion = it
++            promoted.append(it)
+             shutil.copy(w(it), run / "weights" / "champion.json")
+     r.note("done")
+ 
+diff --git a/ai/start-training.ps1 b/ai/start-training.ps1
+new file mode 100644
+index 0000000..8e4ad4e
+--- /dev/null
++++ b/ai/start-training.ps1
+@@ -0,0 +1,27 @@
++﻿# Starts (or resumes) the 4-player training loop in its own hidden process, detached from
++# the terminal or chat session that launches it, plus the keep-awake helper.
++# (A loop started from a session's shell dies when that session ends: its child processes
++# then fail to start with 0xC0000142.)
++# runs/v3 (2026-11-01): continues from runs/v2 iteration 50 with PUCT c=0.5 (c=1.25 lost
++# 0.345 ± 0.066 to it in a 1-vs-3 arena), no promotion gate, a window of 10 data sets seeded
++# with v2's last 10, and progress measured against v2 it050 (c=1.25) and heuristic-mcts.
++# Since iteration 5 the networks run in batches on the GPU (infer_server.py): about 3.5x the
++# self-play games per CPU thread; 14 threads leave the server and the system some room.
++# -Runs: the runs folder (default: next to this script), e.g. the main checkout's from a worktree.
++# Usage: powershell -ExecutionPolicy Bypass -File ai\start-training.ps1 [-Runs D:\...\ai\runs]
++param([string]$Runs = "$PSScriptRoot\runs")
++$ai = $PSScriptRoot
++# a worktree has no virtual environment of its own: use the one next to the runs folder
++$py = if (Test-Path "$ai\.venv") { "$ai\.venv\Scripts\python.exe" } else { "$Runs\..\.venv\Scripts\python.exe" }
++$prior = 41..50 | ForEach-Object { "$Runs\v2\data\it{0:d3}" -f $_ } | ForEach-Object { "`"$_`"" }
++$anchor = "`"az:w=$Runs\v2\weights\it050.json,sims=200`""
++$loopArgs = @('loop.py', '--run', "`"$Runs\v3`"", '--iters', '200', '--init-weights', "`"$Runs\v2\weights\it050.json`"",
++	'--c', '0.5', '--window', '10', '--epochs', '1.5', '--eval-games', '200', '--gpu', '--threads', '14',
++	'--anchors', $anchor, '--prior-data') + $prior
++Start-Process -FilePath $py -WorkingDirectory $ai -WindowStyle Hidden -ArgumentList $loopArgs `
++	-RedirectStandardOutput "$Runs\v3\stdout-detached.txt" -RedirectStandardError "$Runs\v3\stderr-detached.txt"
++$awake = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'keep-awake\.ps1' }
++if (-not $awake) {
++	Start-Process powershell -WindowStyle Hidden -ArgumentList "-ExecutionPolicy Bypass -File `"$ai\keep-awake.ps1`""
++}
++"training started; log: $Runs\v3\log.txt"
+diff --git a/ai/start-training.sh b/ai/start-training.sh
+index 8ae6d56..f5547c3 100644
+--- a/ai/start-training.sh
++++ b/ai/start-training.sh
+@@ -1,8 +1,9 @@
+ #!/bin/sh
+-# Waits for the warm-up self-play to finish, then runs the training loop (resumable).
++# Runs the 4-player training loop (resumable: rerun this script to continue).
++# Prefer start-training.ps1, which detaches the loop from the launching session; see it for
++# what runs/v3 is.
+ cd "$(dirname "$0")"
+-until [ -f runs/warmup/data/meta.json ]; do sleep 30; done
+-# it000 was a preview trained on half of the warm-up data: retrain on all of it
+-if [ ! -f runs/main/champions.jsonl ]; then rm -f runs/main/weights/it000.json runs/main/weights/it000.metrics.json; fi
+-.venv/Scripts/python.exe loop.py --run runs/main --iters 40 >> runs/main/stdout.txt 2>&1
++.venv/Scripts/python.exe loop.py --run runs/v3 --iters 200 --init-weights runs/v2/weights/it050.json \
++	--c 0.5 --window 10 --epochs 1.5 --eval-games 200 --threads 12 --anchors "az:w=$PWD/runs/v2/weights/it050.json,sims=200" \
++	--prior-data $(for i in $(seq 41 50); do printf "runs/v2/data/it%03d " $i; done) >> runs/v3/stdout.txt 2>&1
+ echo "loop exited with $?"
+diff --git a/engine/src/ai/az.ts b/engine/src/ai/az.ts
+index 82c8d1f..d555722 100644
+--- a/engine/src/ai/az.ts
++++ b/engine/src/ai/az.ts
+@@ -27,22 +27,27 @@ export interface Evaluation {
+ 
+ export type Evaluator = (s: GameState) => Evaluation;
+ 
++// The network's outputs for player `me` to move in an n-player game as an Evaluation (the
++// value logits are rotated so 0 = player to move).
++export function toEvaluation(policy: ArrayLike<number>, valueLogits: ArrayLike<number>, me: number, n: number): Evaluation {
++	let max = -Infinity;
++	for (let k = 0; k < n; k++) {
++		max = Math.max(max, valueLogits[k] as number);
++	}
++	const e = Array.from({ length: n }, (_, k) => Math.exp((valueLogits[k] as number) - max));
++	const z = e.reduce((a, b) => a + b, 0);
++	const value = new Array<number>(n);
++	for (let k = 0; k < n; k++) {
++		value[(me + k) % n] = (e[k] as number) / z;
++	}
++	return { policy, value };
++}
++
+ export function netEvaluator(net: Net): Evaluator {
+ 	return (s) => {
+ 		const me = toMove(s);
+ 		const out = forward(net, encodeObservation(s, me));
+-		const n = s.numPlayers;
+-		let max = -Infinity;
+-		for (let k = 0; k < n; k++) {
+-			max = Math.max(max, out.value[k] as number);
+-		}
+-		const e = Array.from({ length: n }, (_, k) => Math.exp((out.value[k] as number) - max));
+-		const z = e.reduce((a, b) => a + b, 0);
+-		const value = new Array<number>(n);
+-		for (let k = 0; k < n; k++) {
+-			value[(me + k) % n] = (e[k] as number) / z;
+-		}
+-		return { policy: out.policy, value };
++		return toEvaluation(out.policy, out.value, me, s.numPlayers);
+ 	};
+ }
+ 
+@@ -155,14 +160,17 @@ function select(node: TreeNode, edges: Edge[], prior: number[], mover: number, o
+ 	return best;
+ }
+ 
+-export function azSearch(s: GameState, evaluate: Evaluator, opt: AzOptions, rng: RngState): SearchInfo {
++// The search as a generator: it yields each state it needs evaluated and is resumed with
++// that state's Evaluation, so a driver can evaluate the states of many searches in one
++// batch. A yielded state is only valid until the generator is resumed.
++export function* azSearchSteps(s: GameState, opt: AzOptions, rng: RngState): Generator<GameState, SearchInfo, Evaluation> {
+ 	const me = toMove(s);
+ 	const seats = s.numPlayers;
+ 	const rootSteps = legalSteps(s);
+ 	if (rootSteps.length === 1) {
+ 		return { steps: rootSteps, visits: [1], step: rootSteps[0] as Step };
+ 	}
+-	const root = new TreeNode(evaluate(s));
++	const root = new TreeNode(yield s);
+ 	// the searcher's own legal steps do not depend on hidden information
+ 	const rootEdges = root.legalEdges(rootSteps, seats);
+ 	let rootPrior = priors(rootEdges);
+@@ -196,7 +204,7 @@ export function azSearch(s: GameState, evaluate: Evaluator, opt: AzOptions, rng:
+ 				node = e.child;
+ 				continue;
+ 			}
+-			e.child = new TreeNode(evaluate(d));
++			e.child = new TreeNode(yield d);
+ 			value = e.child.value;
+ 			break;
+ 		}
+@@ -225,6 +233,15 @@ export function azSearch(s: GameState, evaluate: Evaluator, opt: AzOptions, rng:
+ 	return { steps: rootSteps, visits: rootEdges.map((e) => e.n), step: rootSteps[best] as Step, rootValue };
+ }
+ 
++export function azSearch(s: GameState, evaluate: Evaluator, opt: AzOptions, rng: RngState): SearchInfo {
++	const it = azSearchSteps(s, opt, rng);
++	let r = it.next();
++	while (!r.done) {
++		r = it.next(evaluate(r.value));
++	}
++	return r.value;
++}
++
+ export function azAgent(evaluate: Evaluator, opt: AzOptions): Agent {
+ 	const search = (s: GameState, rng: RngState) => azSearch(s, evaluate, opt, rng);
+ 	return { name: "az", choose: (s, rng) => search(s, rng).step, search };
+diff --git a/engine/tools/_net-bench.ts b/engine/tools/_net-bench.ts
+new file mode 100644
+index 0000000..55cea52
+--- /dev/null
++++ b/engine/tools/_net-bench.ts
+@@ -0,0 +1,26 @@
++// Cost of one network evaluation vs one search, per network size: node tools/_net-bench.ts
++import { azSearch, netEvaluator, AZ_DEFAULTS } from "../src/ai/az.ts";
++import { forward, randomNet } from "../src/ai/net.ts";
++import { applyStep, legalSteps, newGame } from "../src/game.ts";
++import { encodeObservation } from "../src/observation.ts";
++import { seedRng } from "../src/rng.ts";
++
++const s = newGame(4, 7);
++const rng = seedRng(1);
++for (let i = 0; i < 60 && !s.over; i++) {
++	const l = legalSteps(s);
++	applyStep(s, l[i % l.length]!);
++}
++const x = encodeObservation(s, 0);
++for (const [h, b] of [[256, 3], [384, 4], [512, 4], [512, 6]]) {
++	const net = randomNet(h!, b!, 3);
++	for (let i = 0; i < 200; i++) forward(net, x);
++	let t = performance.now();
++	for (let i = 0; i < 2000; i++) forward(net, x);
++	const fw = (performance.now() - t) / 2000;
++	const ev = netEvaluator(net);
++	azSearch(s, ev, { ...AZ_DEFAULTS, sims: 200 }, rng);
++	t = performance.now();
++	for (let i = 0; i < 5; i++) azSearch(s, ev, { ...AZ_DEFAULTS, sims: 200 }, rng);
++	console.log(`${h}x${b}: forward ${fw.toFixed(3)} ms, search200 ${((performance.now() - t) / 5).toFixed(1)} ms`);
++}
+diff --git a/engine/tools/_sim-profile.ts b/engine/tools/_sim-profile.ts
+new file mode 100644
+index 0000000..22777da
+--- /dev/null
++++ b/engine/tools/_sim-profile.ts
+@@ -0,0 +1,33 @@
++// Where a simulation's time goes besides the network, and how sparse observations are.
++import { applyStep, legalSteps, newGame, toMove } from "../src/game.ts";
++import { determinize, encodeObservation } from "../src/observation.ts";
++import { seedRng } from "../src/rng.ts";
++
++const rng = seedRng(1);
++let nnz = 0, cnt = 0, tDet = 0, tLeg = 0, tApp = 0, tEnc = 0;
++for (let g = 0; g < 5; g++) {
++	const s = newGame(4, 100 + g);
++	while (!s.over) {
++		const me = toMove(s);
++		let t = performance.now();
++		const d = determinize(s, me, rng);
++		tDet += performance.now() - t;
++		t = performance.now();
++		const l = legalSteps(d);
++		tLeg += performance.now() - t;
++		t = performance.now();
++		applyStep(d, l[0]!);
++		tApp += performance.now() - t;
++		if (!d.over) {
++			t = performance.now();
++			const x = encodeObservation(d, toMove(d));
++			tEnc += performance.now() - t;
++			for (const v of x) if (v !== 0) nnz++;
++		}
++		cnt++;
++		const l2 = legalSteps(s);
++		applyStep(s, l2[Math.floor(Math.random() * l2.length)]!);
++	}
++}
++const f = (v: number) => (v / cnt).toFixed(4);
++console.log({ samples: cnt, nnz: (nnz / cnt).toFixed(1), msDeterminize: f(tDet), msLegal: f(tLeg), msApply: f(tApp), msEncode: f(tEnc) });
+diff --git a/engine/tools/agents.ts b/engine/tools/agents.ts
+index 12f75ed..32e9cb0 100644
+--- a/engine/tools/agents.ts
++++ b/engine/tools/agents.ts
+@@ -5,7 +5,7 @@
+ 
+ import { readFileSync } from "node:fs";
+ import type { Agent } from "../src/ai/agents.ts";
+-import { AZ_DEFAULTS, azAgent, netEvaluator, policyAgent } from "../src/ai/az.ts";
++import { AZ_DEFAULTS, type AzOptions, azAgent, netEvaluator, policyAgent } from "../src/ai/az.ts";
+ import { type Net, type WeightsJson, loadNet } from "../src/ai/net.ts";
+ import { makeAgent as makeBaseAgent, parseSpec } from "../src/ai/registry.ts";
+ 
+@@ -40,23 +40,35 @@ export function adoptNets(shared: Record<string, Net> | undefined): void {
+ 	}
+ }
+ 
+-export function makeAgent(spec: string): Agent {
++// The weights and search options of an "az:..." spec, null for any other agent.
++export function azSpec(spec: string): { w: string; opt: AzOptions } | null {
+ 	const { name, opts, strs } = parseSpec(spec);
+-	if (name !== "az" && name !== "az-policy") {
+-		return makeBaseAgent(spec);
++	if (name !== "az") {
++		return null;
+ 	}
+ 	if (!strs.w) {
+ 		throw new Error(`${spec}: missing w=<weights.json>`);
+ 	}
+-	const evaluate = netEvaluator(netFor(strs.w));
++	return {
++		w: strs.w,
++		opt: {
++			sims: opts.sims ?? AZ_DEFAULTS.sims,
++			c: opts.c ?? AZ_DEFAULTS.c,
++			noiseAlpha: opts.noise ?? AZ_DEFAULTS.noiseAlpha,
++			noiseFrac: opts.noiseFrac ?? AZ_DEFAULTS.noiseFrac,
++			fpu: opts.fpu ?? AZ_DEFAULTS.fpu,
++		},
++	};
++}
++
++export function makeAgent(spec: string): Agent {
++	const { name, strs } = parseSpec(spec);
+ 	if (name === "az-policy") {
+-		return policyAgent(evaluate);
++		if (!strs.w) {
++			throw new Error(`${spec}: missing w=<weights.json>`);
++		}
++		return policyAgent(netEvaluator(netFor(strs.w)));
+ 	}
+-	return azAgent(evaluate, {
+-		sims: opts.sims ?? AZ_DEFAULTS.sims,
+-		c: opts.c ?? AZ_DEFAULTS.c,
+-		noiseAlpha: opts.noise ?? AZ_DEFAULTS.noiseAlpha,
+-		noiseFrac: opts.noiseFrac ?? AZ_DEFAULTS.noiseFrac,
+-		fpu: opts.fpu ?? AZ_DEFAULTS.fpu,
+-	});
++	const az = azSpec(spec);
++	return az ? azAgent(netEvaluator(netFor(az.w)), az.opt) : makeBaseAgent(spec);
+ }
+diff --git a/engine/tools/arena.ts b/engine/tools/arena.ts
+index 9970319..056d726 100644
+--- a/engine/tools/arena.ts
++++ b/engine/tools/arena.ts
+@@ -3,14 +3,18 @@
+ // the baseline is 1/players. Resumable: chunks of games are saved under out/arena/<tag>/.
+ // Usage: node tools/arena.ts --candidate heuristic --opponents random [--games 400]
+ //        (several opponents: "a;b;c", or "a,b,c" without options) [--players 4] [--threads 16] [--seed 1] [--tag name] [--quick]
++//        [--gpu PORT --parallel 64]   (networks evaluated in batches by ai/infer_server.py; the
++//        games are the same, up to the GPU's rounding, but msPerDecision is then wall time)
+ 
+ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+ import { availableParallelism } from "node:os";
+ import { parseArgs } from "node:util";
+ import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
++import type { Evaluation } from "../src/ai/az.ts";
+ import { adoptNets, makeAgent, shareNets } from "./agents.ts";
+-import { applyStep, legalSteps, newGame, toMove } from "../src/game.ts";
+-import { seedRng } from "../src/rng.ts";
++import { type EvalRequest, GpuClient, type Player, Players, choose, runBatched } from "./gpu.ts";
++import { type Step, applyStep, legalSteps, newGame, toMove } from "../src/game.ts";
++import { type RngState, seedRng } from "../src/rng.ts";
+ 
+ const CHUNK = 25;
+ 
+@@ -79,11 +83,83 @@ function playChunk(job: Job): GameRecord[] {
+ 	return out;
+ }
+ 
++// Game `index` with every seat's network evaluated by the driver (GPU mode). The time
++// fields are wall time shared with the games played alongside.
++function* playGame(job: Job, ps: Players, index: number): Generator<EvalRequest, GameRecord, Evaluation> {
++	const seed = job.seed * 1_000_000 + index;
++	const seat = index % job.players;
++	const agents = Array.from({ length: job.players }, (_, q) =>
++		ps.player(q === seat ? job.candidate : (job.opponents[(q - (q > seat ? 1 : 0)) % job.opponents.length] as string)),
++	);
++	const rngs = agents.map((_, q) => seedRng(seed * 7 + q + 1));
++	const s = newGame(job.players, seed);
++	const t0 = performance.now();
++	let steps = 0;
++	let candidateMs = 0;
++	let decisions = 0;
++	while (!s.over) {
++		const p = toMove(s);
++		const legal = legalSteps(s);
++		let step = legal[0] as Step;
++		if (legal.length > 1) {
++			const t = performance.now();
++			step = yield* choose(agents[p] as Player, s, rngs[p] as RngState);
++			if (p === seat) {
++				candidateMs += performance.now() - t;
++				decisions++;
++			}
++		}
++		applyStep(s, step);
++		if (++steps > 4000) {
++			throw new Error(`game ${seed} too long`);
++		}
++	}
++	return { seed, seat, shares: s.result?.shares ?? [], vp: s.result?.vp ?? [], steps, ms: performance.now() - t0, candidateMs, decisions };
++}
++
++async function playChunksBatched(jobs: Job[], port: number, parallel: number): Promise<void> {
++	if (jobs.length === 0) {
++		return;
++	}
++	// every job names the same agents: a network's index is the same in all
++	const ps = new Players();
++	for (const spec of [(jobs[0] as Job).candidate, ...(jobs[0] as Job).opponents]) {
++		ps.player(spec);
++	}
++	const client = await GpuClient.open(port, ps.nets);
++	const results = jobs.map(() => ({ left: CHUNK, games: new Array<GameRecord>(CHUNK) }));
++	const queue = jobs.flatMap((job, j) => Array.from({ length: CHUNK }, (_, g) => ({ j, g })));
++	let at = 0;
++	await runBatched(
++		client,
++		() => {
++			const t = queue[at++];
++			if (!t) {
++				return null;
++			}
++			return (function* () {
++				const job = jobs[t.j] as Job;
++				const res = results[t.j] as (typeof results)[number];
++				res.games[t.g] = yield* playGame(job, ps, job.chunk * CHUNK + t.g);
++				if (--res.left === 0) {
++					parentPort?.postMessage({ chunk: job.chunk, games: res.games });
++				}
++			})();
++		},
++		parallel,
++	);
++	client.close();
++}
++
+ if (!isMainThread) {
+-	const { jobs, nets } = workerData as { jobs: Job[]; nets: ReturnType<typeof shareNets> };
+-	adoptNets(nets);
+-	for (const job of jobs) {
+-		parentPort?.postMessage({ chunk: job.chunk, games: playChunk(job) });
++	const { jobs, nets, gpu, parallel } = workerData as { jobs: Job[]; nets: ReturnType<typeof shareNets>; gpu: number | null; parallel: number };
++	if (gpu) {
++		await playChunksBatched(jobs, gpu, parallel);
++	} else {
++		adoptNets(nets);
++		for (const job of jobs) {
++			parentPort?.postMessage({ chunk: job.chunk, games: playChunk(job) });
++		}
+ 	}
+ } else {
+ 	const { values } = parseArgs({
+@@ -95,6 +171,8 @@ if (!isMainThread) {
+ 			threads: { type: "string", default: String(availableParallelism()) },
+ 			seed: { type: "string", default: "1" },
+ 			tag: { type: "string" },
++			gpu: { type: "string" },
++			parallel: { type: "string", default: "64" },
+ 			quick: { type: "boolean", default: false },
+ 		},
+ 	});
+@@ -117,12 +195,13 @@ if (!isMainThread) {
+ 	console.log(`arena ${tag}: ${nChunks * CHUNK} games, ${nChunks - todo.length} chunks done, ${threads} threads`);
+ 	const t0 = performance.now();
+ 	if (todo.length > 0) {
+-		const nets = shareNets([values.candidate as string, ...opponents]);
++		const gpu = values.gpu ? Number(values.gpu) : null;
++		const nets = gpu ? {} : shareNets([values.candidate as string, ...opponents]);
+ 		await Promise.all(
+ 			Array.from({ length: threads }, (_, w) => {
+ 				const mine = todo.filter((_, i) => i % threads === w);
+ 				return new Promise<void>((resolve, reject) => {
+-					const worker = new Worker(new URL(import.meta.url), { workerData: { jobs: mine, nets } });
++					const worker = new Worker(new URL(import.meta.url), { workerData: { jobs: mine, nets, gpu, parallel: Number(values.parallel) } });
+ 					worker.on("message", (m: { chunk: number; games: GameRecord[] }) => {
+ 						writeFileSync(file(m.chunk), JSON.stringify(m.games));
+ 						process.stdout.write(".");
+diff --git a/engine/tools/gpu-parity.ts b/engine/tools/gpu-parity.ts
+new file mode 100644
+index 0000000..da02767
+--- /dev/null
++++ b/engine/tools/gpu-parity.ts
+@@ -0,0 +1,49 @@
++// Does ai/infer_server.py compute what the engine's own inference does?
++// Usage: node tools/gpu-parity.ts --gpu PORT --w weights.json [--states 200]
++// Prints the largest difference in policy logits and in win shares over positions from
++// random games (fp32 on the GPU differs from the engine's double accumulation by ~1e-5;
++// --half on the server by ~1e-2).
++
++import { parseArgs } from "node:util";
++import { netEvaluator, toEvaluation } from "../src/ai/az.ts";
++import { POLICY_SIZE } from "../src/encoding.ts";
++import { type GameState, type Step, applyStep, legalSteps, newGame, toMove } from "../src/game.ts";
++import { nextU32, seedRng } from "../src/rng.ts";
++import { netFor } from "./agents.ts";
++import { GpuClient } from "./gpu.ts";
++
++const { values } = parseArgs({ options: { gpu: { type: "string" }, w: { type: "string" }, states: { type: "string", default: "200" } } });
++if (!values.gpu || !values.w) {
++	throw new Error("--gpu and --w are required");
++}
++const states: GameState[] = [];
++const rng = seedRng(5);
++for (let g = 0; states.length < Number(values.states); g++) {
++	const s = newGame(4, 900 + g);
++	while (!s.over && states.length < Number(values.states)) {
++		const l = legalSteps(s);
++		applyStep(s, l[nextU32(rng) % l.length] as Step);
++		if (!s.over && nextU32(rng) % 4 === 0) {
++			states.push(structuredClone(s));
++		}
++	}
++}
++const client = await GpuClient.open(Number(values.gpu), [values.w]);
++const t0 = performance.now();
++const a = await client.evaluate(0, states);
++const ms = performance.now() - t0;
++client.close();
++const local = netEvaluator(netFor(values.w));
++let policyDiff = 0;
++let valueDiff = 0;
++states.forEach((s, i) => {
++	const want = local(s);
++	const got = toEvaluation(a.policy.subarray(i * POLICY_SIZE, (i + 1) * POLICY_SIZE), a.value.subarray(i * 4, (i + 1) * 4), toMove(s), s.numPlayers);
++	for (let k = 0; k < POLICY_SIZE; k++) {
++		policyDiff = Math.max(policyDiff, Math.abs((want.policy[k] as number) - (got.policy[k] as number)));
++	}
++	want.value.forEach((v, k) => {
++		valueDiff = Math.max(valueDiff, Math.abs(v - (got.value[k] as number)));
++	});
++});
++console.log(JSON.stringify({ states: states.length, policyDiff, valueDiff, batchMs: +ms.toFixed(1) }));
+diff --git a/engine/tools/gpu.ts b/engine/tools/gpu.ts
+new file mode 100644
+index 0000000..74b0c83
+--- /dev/null
++++ b/engine/tools/gpu.ts
+@@ -0,0 +1,232 @@
++// Batched network evaluation through ai/infer_server.py (protocol described there).
++//
++// A worker plays many games side by side. Each game is a generator that yields the states
++// it needs evaluated (EvalRequest) and is resumed with their Evaluation; runBatched sends
++// the waiting states of all games as one request per network. The games are split into two
++// lanes, so one lane's search runs on the CPU while the other's batch is on the GPU.
++
++import { Socket, connect } from "node:net";
++import type { Agent, SearchInfo } from "../src/ai/agents.ts";
++import { type AzOptions, type Evaluation, type Evaluator, azSearchSteps, netEvaluator, toEvaluation } from "../src/ai/az.ts";
++import { POLICY_SIZE } from "../src/encoding.ts";
++import { type GameState, type Step, toMove } from "../src/game.ts";
++import { OBS_SIZE, encodeObservation } from "../src/observation.ts";
++import type { RngState } from "../src/rng.ts";
++import { azSpec, makeAgent, netFor } from "./agents.ts";
++
++const SEATS = 4;
++
++export interface EvalRequest {
++	// index into the client's network list
++	net: number;
++	state: GameState;
++}
++
++export type BatchedTask = Generator<EvalRequest, void, Evaluation>;
++
++// A seat's player: a network search, evaluated by whoever drives the generators below, or
++// any other agent, which plays on its own.
++export type Player = { net: number; opt: AzOptions } | { agent: Agent };
++
++// The players of agent specs; the networks they use are numbered in `nets`.
++export class Players {
++	readonly nets: string[] = [];
++
++	player(spec: string): Player {
++		const az = azSpec(spec);
++		if (!az) {
++			return { agent: makeAgent(spec) };
++		}
++		if (!this.nets.includes(az.w)) {
++			this.nets.push(az.w);
++		}
++		return { net: this.nets.indexOf(az.w), opt: az.opt };
++	}
++}
++
++export function* search(p: Player, s: GameState, rng: RngState): Generator<EvalRequest, SearchInfo | null, Evaluation> {
++	if ("agent" in p) {
++		return p.agent.search?.(s, rng) ?? null;
++	}
++	const it = azSearchSteps(s, p.opt, rng);
++	let r = it.next();
++	while (!r.done) {
++		r = it.next(yield { net: p.net, state: r.value });
++	}
++	return r.value;
++}
++
++export function* choose(p: Player, s: GameState, rng: RngState): Generator<EvalRequest, Step, Evaluation> {
++	return "agent" in p ? p.agent.choose(s, rng) : ((yield* search(p, s, rng)) as SearchInfo).step;
++}
++
++// Drives a game generator with the networks evaluated on this thread.
++export function runLocally<T>(nets: readonly string[], task: Generator<EvalRequest, T, Evaluation>): T {
++	const evaluators = nets.map((w) => netEvaluator(netFor(w)));
++	let r = task.next();
++	while (!r.done) {
++		r = task.next((evaluators[r.value.net] as Evaluator)(r.value.state));
++	}
++	return r.value;
++}
++
++interface Answer {
++	policy: Float32Array;
++	value: Float32Array;
++}
++
++export class GpuClient {
++	private chunks: Buffer[] = [];
++	private buffered = 0;
++	private waiting: ((frame: Buffer) => void)[] = [];
++	private readonly sock: Socket;
++
++	private constructor(sock: Socket) {
++		this.sock = sock;
++		sock.setNoDelay(true);
++		sock.on("data", (d: Buffer) => {
++			this.chunks.push(d);
++			this.buffered += d.length;
++			this.drain();
++		});
++	}
++
++	static async open(port: number, nets: readonly string[]): Promise<GpuClient> {
++		const sock = await new Promise<Socket>((resolve, reject) => {
++			const s = connect(port, "127.0.0.1", () => resolve(s));
++			s.once("error", reject);
++		});
++		const client = new GpuClient(sock);
++		const hello = JSON.parse((await client.request(Buffer.from(JSON.stringify({ nets })))).toString("utf8")) as { ok: boolean };
++		if (!hello.ok) {
++			throw new Error("inference server refused the networks");
++		}
++		return client;
++	}
++
++	close(): void {
++		this.sock.end();
++	}
++
++	private drain(): void {
++		for (;;) {
++			if (this.buffered < 4) {
++				return;
++			}
++			const head = this.chunks.length === 1 ? (this.chunks[0] as Buffer) : Buffer.concat(this.chunks);
++			const n = head.readUInt32LE(0);
++			if (head.length < 4 + n) {
++				this.chunks = [head];
++				return;
++			}
++			const frame = head.subarray(4, 4 + n);
++			const rest = head.subarray(4 + n);
++			this.chunks = rest.length > 0 ? [rest] : [];
++			this.buffered = rest.length;
++			(this.waiting.shift() as (frame: Buffer) => void)(frame);
++		}
++	}
++
++	private request(payload: Buffer): Promise<Buffer> {
++		const head = Buffer.alloc(4);
++		head.writeUInt32LE(payload.length, 0);
++		this.sock.write(Buffer.concat([head, payload]));
++		return new Promise((resolve) => this.waiting.push(resolve));
++	}
++
++	async evaluate(net: number, states: readonly GameState[]): Promise<Answer> {
++		const count = states.length;
++		const payload = Buffer.alloc(8 + count * OBS_SIZE * 2);
++		payload.writeUInt32LE(net, 0);
++		payload.writeUInt32LE(count, 4);
++		const obs = new Float16Array(payload.buffer, payload.byteOffset + 8, count * OBS_SIZE);
++		states.forEach((s, i) => obs.set(encodeObservation(s, toMove(s)), i * OBS_SIZE));
++		const frame = await this.request(payload);
++		// copy out of the socket buffer: the policy views outlive the frame
++		const bytes = new Uint8Array(frame.subarray(4));
++		if (frame.readUInt32LE(0) !== count || bytes.length !== count * (POLICY_SIZE + SEATS) * 4) {
++			throw new Error("bad answer from the inference server");
++		}
++		return {
++			policy: new Float32Array(bytes.buffer, 0, count * POLICY_SIZE),
++			value: new Float32Array(bytes.buffer, count * POLICY_SIZE * 4, count * SEATS),
++		};
++	}
++}
++
++interface Slot {
++	task: BatchedTask;
++	request: EvalRequest;
++}
++
++// Runs the tasks `next` hands out, `parallel` at a time, until it returns null.
++export async function runBatched(client: GpuClient, next: () => BatchedTask | null, parallel: number): Promise<void> {
++	// start a task and run it to its first request; null if there are no more tasks
++	const start = (): Slot | null => {
++		for (;;) {
++			const task = next();
++			if (!task) {
++				return null;
++			}
++			const r = task.next();
++			if (!r.done) {
++				return { task, request: r.value };
++			}
++		}
++	};
++	const lanes: Slot[][] = [[], []];
++	for (let i = 0; i < parallel; i++) {
++		const slot = start();
++		if (!slot) {
++			break;
++		}
++		(lanes[i % 2] as Slot[]).push(slot);
++	}
++	const send = async (lane: Slot[]): Promise<Evaluation[]> => {
++		const out = new Array<Evaluation>(lane.length);
++		const byNet = new Map<number, number[]>();
++		lane.forEach((sl, i) => {
++			const list = byNet.get(sl.request.net) ?? [];
++			list.push(i);
++			byNet.set(sl.request.net, list);
++		});
++		await Promise.all(
++			[...byNet].map(async ([net, idx]) => {
++				const states = idx.map((i) => (lane[i] as Slot).request.state);
++				const a = await client.evaluate(net, states);
++				idx.forEach((i, k) => {
++					const s = states[k] as GameState;
++					out[i] = toEvaluation(a.policy.subarray(k * POLICY_SIZE, (k + 1) * POLICY_SIZE), a.value.subarray(k * SEATS, (k + 1) * SEATS), toMove(s), s.numPlayers);
++				});
++			}),
++		);
++		return out;
++	};
++	// resume each slot with its answer; finished tasks make room for new ones
++	const advance = (lane: Slot[], answers: Evaluation[]): Slot[] => {
++		const kept: Slot[] = [];
++		lane.forEach((sl, i) => {
++			const r = sl.task.next(answers[i] as Evaluation);
++			if (!r.done) {
++				kept.push({ task: sl.task, request: r.value });
++				return;
++			}
++			const fresh = start();
++			if (fresh) {
++				kept.push(fresh);
++			}
++		});
++		return kept;
++	};
++	const pending: (Promise<Evaluation[]> | null)[] = lanes.map((l) => (l.length > 0 ? send(l) : null));
++	while (pending.some((p) => p)) {
++		for (let k = 0; k < 2; k++) {
++			const p = pending[k];
++			if (!p) {
++				continue;
++			}
++			lanes[k] = advance(lanes[k] as Slot[], await p);
++			pending[k] = (lanes[k] as Slot[]).length > 0 ? send(lanes[k] as Slot[]) : null;
++		}
++	}
++}
+diff --git a/engine/tools/records.ts b/engine/tools/records.ts
+index fb38998..5001cfc 100644
+--- a/engine/tools/records.ts
++++ b/engine/tools/records.ts
+@@ -80,6 +80,12 @@ export class RecordWriter {
+ 		this.pending = [];
+ 	}
+ 
++	// Appends the finished games of another writer (games played side by side each have
++	// their own writer).
++	absorb(other: RecordWriter): void {
++		this.done.push(...other.done);
++	}
++
+ 	get samples(): number {
+ 		return this.done.length;
+ 	}
+diff --git a/engine/tools/selfplay.ts b/engine/tools/selfplay.ts
+index 2b6f67a..872092a 100644
+--- a/engine/tools/selfplay.ts
++++ b/engine/tools/selfplay.ts
+@@ -8,6 +8,13 @@
+ // The first --temp-moves decisions of a game are sampled in proportion to the visits, the
+ // rest take the search's choice. Resumable: finished chunks are skipped; meta.json is
+ // written when all chunks exist.
++// League: with --league "specA;specB" --league-prob p, a game is, with probability p, a
++// league game: one or two random seats are played by agents drawn from the league (past
++// champions, heuristic-mcts). Their moves are not recorded; they keep the network from
++// only learning to beat itself.
++// GPU: with --gpu PORT (ai/infer_server.py listening there) each thread plays --parallel
++// games side by side and the networks are evaluated in batches on the GPU (a game's ms is
++// then wall time shared with the other games).
+ 
+ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+ import { availableParallelism } from "node:os";
+@@ -15,7 +22,9 @@ import { join } from "node:path";
+ import { parseArgs } from "node:util";
+ import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+ import type { Agent } from "../src/ai/agents.ts";
+-import { adoptNets, makeAgent, shareNets } from "./agents.ts";
++import type { Evaluation } from "../src/ai/az.ts";
++import { adoptNets, shareNets } from "./agents.ts";
++import { type EvalRequest, GpuClient, type Player, Players, choose, runBatched, runLocally, search } from "./gpu.ts";
+ import { type Step, applyStep, legalSteps, newGame, toMove } from "../src/game.ts";
+ import { type RngState, nextU32, seedRng } from "../src/rng.ts";
+ import { RecordWriter } from "./records.ts";
+@@ -29,6 +38,8 @@ interface Job {
+ 	players: number;
+ 	seed: number;
+ 	chunkSize: number;
++	league: string[];
++	leagueProb: number;
+ }
+ 
+ interface GameStat {
+@@ -38,6 +49,8 @@ interface GameStat {
+ 	decisions: number;
+ 	samples: number;
+ 	ms: number;
++	// seat -> league agent spec, for league games
++	league?: Record<number, string>;
+ }
+ 
+ const uniform = (rng: RngState) => nextU32(rng) / 4294967296;
+@@ -61,55 +74,130 @@ function sampleByVisits(steps: Step[], visits: number[], rng: RngState): Step {
+ 	return steps[last] as Step;
+ }
+ 
+-function playChunk(job: Job): { buffer: Buffer; stats: GameStat[] } {
+-	const full = makeAgent(job.agent);
+-	const fast: Agent | null = job.fastAgent ? makeAgent(job.fastAgent) : null;
+-	if (!full.search) {
++interface Seats {
++	nets: string[];
++	full: Player;
++	fast: Player | null;
++	league: Player[];
++}
++
++function seats(job: Job): Seats {
++	const ps = new Players();
++	const full = ps.player(job.agent);
++	if ("agent" in full && !full.agent.search) {
+ 		throw new Error(`${job.agent} does not report its search`);
+ 	}
++	return { nets: ps.nets, full, fast: job.fastAgent ? ps.player(job.fastAgent) : null, league: job.league.map((spec) => ps.player(spec)) };
++}
++
++// Game g of the job; its decisions go to `writer`.
++function* playGame(job: Job, ps: Seats, g: number, writer: RecordWriter): Generator<EvalRequest, GameStat, Evaluation> {
++	const seed = job.seed * 1_000_000 + job.chunk * job.chunkSize + g;
++	const rng = seedRng(seed * 13 + 5);
++	const s = newGame(job.players, seed);
++	const t0 = performance.now();
++	const before = writer.samples;
++	let decisions = 0;
++	const seatAgent = new Map<number, number>();
++	if (ps.league.length > 0 && uniform(rng) < job.leagueProb) {
++		const seats = Array.from({ length: job.players }, (_, q) => q);
++		const k = uniform(rng) < 0.5 ? 1 : 2;
++		for (let i = 0; i < k; i++) {
++			const [q] = seats.splice(Math.floor(uniform(rng) * seats.length), 1);
++			seatAgent.set(q as number, Math.floor(uniform(rng) * ps.league.length));
++		}
++	}
++	while (!s.over) {
++		const legal = legalSteps(s);
++		if (legal.length === 1) {
++			applyStep(s, legal[0] as Step);
++			continue;
++		}
++		const me = toMove(s);
++		const la = seatAgent.get(me);
++		if (la !== undefined) {
++			applyStep(s, yield* choose(ps.league[la] as Player, s, rng));
++			decisions++;
++			continue;
++		}
++		const record = !ps.fast || uniform(rng) < job.fullProb;
++		const player = (record ? ps.full : ps.fast) as Player;
++		const info = yield* search(player, s, rng);
++		let step: Step;
++		if (info) {
++			if (record) {
++				writer.add(s, me, info.steps, info.visits, info.rootValue);
++			}
++			step = decisions < job.tempMoves ? sampleByVisits(info.steps, info.visits, rng) : info.step;
++		} else {
++			step = (player as { agent: Agent }).agent.choose(s, rng);
++		}
++		applyStep(s, step);
++		decisions++;
++	}
++	writer.finishGame(s, seed);
++	const r = s.result as NonNullable<typeof s.result>;
++	const league = seatAgent.size > 0 ? Object.fromEntries([...seatAgent].map(([q, i]) => [q, job.league[i] as string])) : undefined;
++	return { seed, vp: r.vp, shares: r.shares, decisions, samples: writer.samples - before, ms: Math.round(performance.now() - t0), league };
++}
++
++// One game after the other, the networks evaluated on this thread.
++function playChunk(job: Job): { buffer: Buffer; stats: GameStat[] } {
++	const ps = seats(job);
+ 	const writer = new RecordWriter();
+ 	const stats: GameStat[] = [];
+ 	for (let g = 0; g < job.chunkSize; g++) {
+-		const seed = job.seed * 1_000_000 + job.chunk * job.chunkSize + g;
+-		const rng = seedRng(seed * 13 + 5);
+-		const s = newGame(job.players, seed);
+-		const t0 = performance.now();
+-		const before = writer.samples;
+-		let decisions = 0;
+-		while (!s.over) {
+-			const legal = legalSteps(s);
+-			if (legal.length === 1) {
+-				applyStep(s, legal[0] as Step);
+-				continue;
+-			}
+-			const me = toMove(s);
+-			const record = !fast || uniform(rng) < job.fullProb;
+-			const info = ((record ? full : fast) as Agent).search?.(s, rng) ?? null;
+-			let step: Step;
+-			if (info) {
+-				if (record) {
+-					writer.add(s, me, info.steps, info.visits, info.rootValue);
+-				}
+-				step = decisions < job.tempMoves ? sampleByVisits(info.steps, info.visits, rng) : info.step;
+-			} else {
+-				step = (fast as Agent).choose(s, rng);
+-			}
+-			applyStep(s, step);
+-			decisions++;
+-		}
+-		writer.finishGame(s, seed);
+-		const r = s.result as NonNullable<typeof s.result>;
+-		stats.push({ seed, vp: r.vp, shares: r.shares, decisions, samples: writer.samples - before, ms: Math.round(performance.now() - t0) });
++		stats.push(runLocally(ps.nets, playGame(job, ps, g, writer)));
+ 	}
+ 	return { buffer: writer.toBuffer(), stats };
+ }
+ 
++// All games of the jobs side by side, the networks evaluated in batches on the GPU; a
++// chunk is reported once all its games are over.
++async function playChunksBatched(jobs: Job[], port: number, parallel: number, report: (chunk: number, buffer: Buffer, stats: GameStat[]) => void): Promise<void> {
++	if (jobs.length === 0) {
++		return;
++	}
++	// every job names the same agents, so the network list is the same for all
++	const ps = jobs.map(seats);
++	const client = await GpuClient.open(port, (ps[0] as Seats).nets);
++	const results = jobs.map((job) => ({ left: job.chunkSize, games: new Array<{ writer: RecordWriter; stat: GameStat }>(job.chunkSize) }));
++	const queue = jobs.flatMap((job, j) => Array.from({ length: job.chunkSize }, (_, g) => ({ j, g })));
++	let at = 0;
++	await runBatched(
++		client,
++		() => {
++			const t = queue[at++];
++			if (!t) {
++				return null;
++			}
++			return (function* () {
++				const writer = new RecordWriter();
++				const stat = yield* playGame(jobs[t.j] as Job, ps[t.j] as Seats, t.g, writer);
++				const res = results[t.j] as (typeof results)[number];
++				res.games[t.g] = { writer, stat };
++				if (--res.left === 0) {
++					const all = new RecordWriter();
++					res.games.forEach((x) => all.absorb(x.writer));
++					report((jobs[t.j] as Job).chunk, all.toBuffer(), res.games.map((x) => x.stat));
++				}
++			})();
++		},
++		parallel,
++	);
++	client.close();
++}
++
+ if (!isMainThread) {
+-	const { jobs, nets } = workerData as { jobs: Job[]; nets: ReturnType<typeof shareNets> };
+-	adoptNets(nets);
+-	for (const job of jobs) {
+-		const { buffer, stats } = playChunk(job);
+-		parentPort?.postMessage({ chunk: job.chunk, buffer, stats });
++	const { jobs, nets, gpu, parallel } = workerData as { jobs: Job[]; nets: ReturnType<typeof shareNets>; gpu: number | null; parallel: number };
++	if (gpu) {
++		await playChunksBatched(jobs, gpu, parallel, (chunk, buffer, stats) => parentPort?.postMessage({ chunk, buffer, stats }));
++	} else {
++		adoptNets(nets);
++		for (const job of jobs) {
++			const { buffer, stats } = playChunk(job);
++			parentPort?.postMessage({ chunk: job.chunk, buffer, stats });
++		}
+ 	}
+ } else {
+ 	const { values } = parseArgs({
+@@ -124,6 +212,10 @@ if (!isMainThread) {
+ 			players: { type: "string", default: "4" },
+ 			threads: { type: "string", default: String(availableParallelism()) },
+ 			chunk: { type: "string", default: "10" },
++			league: { type: "string", default: "" },
++			"league-prob": { type: "string", default: "0" },
++			gpu: { type: "string" },
++			parallel: { type: "string", default: "64" },
+ 			quick: { type: "boolean", default: false },
+ 		},
+ 	});
+@@ -148,6 +240,8 @@ if (!isMainThread) {
+ 				players: Number(values.players),
+ 				seed: Number(values.seed),
+ 				chunkSize,
++				league: (values.league as string).split(";").filter(Boolean),
++				leagueProb: Number(values["league-prob"]),
+ 			});
+ 		}
+ 	}
+@@ -156,12 +250,13 @@ if (!isMainThread) {
+ 	const t0 = performance.now();
+ 	let finished = 0;
+ 	if (todo.length > 0) {
+-		const nets = shareNets([values.agent, values["fast-agent"]]);
++		const gpu = values.gpu ? Number(values.gpu) : null;
++		const nets = gpu ? {} : shareNets([values.agent, values["fast-agent"], ...(values.league as string).split(";")]);
+ 		await Promise.all(
+ 			Array.from({ length: threads }, (_, w) => {
+ 				const mine = todo.filter((_, i) => i % threads === w);
+ 				return new Promise<void>((resolve, reject) => {
+-					const worker = new Worker(new URL(import.meta.url), { workerData: { jobs: mine, nets } });
++					const worker = new Worker(new URL(import.meta.url), { workerData: { jobs: mine, nets, gpu, parallel: Number(values.parallel) } });
+ 					worker.on("message", (m: { chunk: number; buffer: Uint8Array; stats: GameStat[] }) => {
+ 						// the stats file marks the chunk as done, so write it last
+ 						writeFileSync(file(m.chunk, "bin"), m.buffer);
+@@ -196,6 +291,14 @@ if (!isMainThread) {
+ 		decisionsPerGame: +(all.reduce((a, g) => a + g.decisions, 0) / n).toFixed(1),
+ 		secPerGameThread: +(all.reduce((a, g) => a + g.ms, 0) / n / 1000).toFixed(2),
+ 		wallSeconds: +((performance.now() - t0) / 1000).toFixed(1),
++		league: (values.league as string).split(";").filter(Boolean),
++		leagueProb: Number(values["league-prob"]),
++		leagueGames: all.filter((g) => g.league).length,
++		// average win share of the league seats in league games (the network's seats share the rest)
++		leagueSeatShare: (() => {
++			const seats = all.flatMap((g) => Object.keys(g.league ?? {}).map((q) => g.shares[Number(q)] as number));
++			return seats.length ? +(seats.reduce((a, b) => a + b, 0) / seats.length).toFixed(3) : null;
++		})(),
+ 	};
+ 	writeFileSync(join(out, "meta.json"), JSON.stringify(meta, null, 1));
+ 	console.log(JSON.stringify(meta, null, 1));

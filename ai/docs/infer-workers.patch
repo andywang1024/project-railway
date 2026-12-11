@@ -1,0 +1,142 @@
+﻿diff --git a/ai/infer_server.py b/ai/infer_server.py
+index 80a46ef..dc8bdb7 100644
+--- a/ai/infer_server.py
++++ b/ai/infer_server.py
+@@ -12,6 +12,7 @@ Prints "ready <port>" once it listens. Usage: python infer_server.py [--port 0]
+ """
+ 
+ import argparse
++import contextlib
+ import json
+ import queue
+ import socket
+@@ -97,10 +98,16 @@ class Server:
+         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+         self.half = half and self.device == "cuda"
+         self.use_graphs = graphs and self.device == "cuda"
+-        self.graphed = {}
+         self.models = {}
+         self.lock = threading.Lock()
+         self.jobs = queue.Queue()
++        # --workers: batches are taken in turn (take_lock) and answered in the same turn order
++        # (ticket), so every connection still gets its answers in request order
++        self.take_lock = threading.Lock()
++        self.gpu_lock = threading.Lock()
++        self.turn = threading.Condition()
++        self.next_ticket = 0
++        self.sending = 0
+ 
+     def model(self, path):
+         with self.lock:
+@@ -132,35 +139,42 @@ class Server:
+         finally:
+             conn.close()
+ 
+-    def gpu_loop(self):
++    def gpu_loop(self, worker=0):
+         import os, time
+         prof = os.environ.get("INFER_PROF")
+         acc = {"wait": 0.0, "prep": 0.0, "gpu": 0.0, "send": 0.0, "batches": 0, "jobs": 0, "states": 0}
+         last = time.perf_counter()
++        graphed = {}  # per worker: a graph's input and output buffers belong to one batch at a time
++        stream = torch.cuda.Stream() if self.device == "cuda" else None
+         while True:
+             t0 = time.perf_counter()
+-            jobs = [self.jobs.get()]
+-            while True:
+-                try:
+-                    jobs.append(self.jobs.get_nowait())
+-                except queue.Empty:
+-                    break
++            with self.take_lock:
++                jobs = [self.jobs.get()]
++                while True:
++                    try:
++                        jobs.append(self.jobs.get_nowait())
++                    except queue.Empty:
++                        break
++                ticket = self.next_ticket
++                self.next_ticket += 1
+             t1 = time.perf_counter()
+             groups = {}
+             for j in jobs:
+                 groups.setdefault(id(j[1]), []).append(j)
+             answers = {}
+             tp = tg = 0.0
+-            with torch.inference_mode():
++            # one worker on the GPU at a time: a CUDA graph capture is invalidated by another thread's
++            # work, and the overlap that matters is one batch's packing/sending with the next forward
++            with self.gpu_lock, torch.inference_mode(), (torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()):
+                 for group in groups.values():
+                     ta = time.perf_counter()
+                     m = group[0][1]
+                     obs = np.concatenate([j[2] for j in group]) if len(group) > 1 else group[0][2]
+                     tb = time.perf_counter()
+                     if self.use_graphs:
+-                        gm = self.graphed.get(id(m))
++                        gm = graphed.get(id(m))
+                         if gm is None:
+-                            gm = self.graphed[id(m)] = Graphed(m, obs.shape[1], self.half)
++                            gm = graphed[id(m)] = Graphed(m, obs.shape[1], self.half)
+                         y = gm(obs)
+                         p_size = y.shape[1] - 8
+                         outs = [y[:, :p_size], y[:, p_size : p_size + 4], y[:, p_size + 4 :]]
+@@ -176,6 +190,9 @@ class Server:
+                         n = len(j[2])
+                         answers[id(j)] = [o[at : at + n] for o in outs]
+                         at += n
++            with self.turn:
++                while self.sending != ticket:
++                    self.turn.wait()
+             t2 = time.perf_counter()
+             # in queue order, so each connection gets its answers in request order
+             for j in jobs:
+@@ -184,6 +201,9 @@ class Server:
+                     send_frame(j[0], struct.pack("<I", len(p)), p.tobytes(), v.tobytes(), a.tobytes())
+                 except OSError:
+                     pass
++            with self.turn:
++                self.sending += 1
++                self.turn.notify_all()
+             t3 = time.perf_counter()
+             if prof:
+                 acc["wait"] += t1 - t0
+@@ -208,9 +228,16 @@ def main():
+     ap.add_argument("--port", type=int, default=0)
+     ap.add_argument("--half", action="store_true", help="fp16 weights and activations")
+     ap.add_argument("--no-graphs", action="store_true", help="eager PyTorch instead of CUDA graphs (the old server)")
++    ap.add_argument("--workers", type=int, default=1,
++                    help="GPU loops taking batches in turn, so one batch's packing and sending overlaps the next one's forward pass")
++    ap.add_argument("--tf32", action="store_true", help="TF32 tensor cores for the fp32 matrix products (~1e-3 relative)")
+     args = ap.parse_args()
++    if args.tf32:
++        torch.backends.cuda.matmul.allow_tf32 = True
++        torch.backends.cudnn.allow_tf32 = True
+     server = Server(args.half, graphs=not args.no_graphs)
+-    threading.Thread(target=server.gpu_loop, daemon=True).start()
++    for k in range(args.workers):
++        threading.Thread(target=server.gpu_loop, args=(k,), daemon=True).start()
+     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+     sock.bind(("127.0.0.1", args.port))
+     sock.listen(64)
+diff --git a/ai/loop.py b/ai/loop.py
+index cad7bf9..a30d4e5 100644
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -183,6 +183,7 @@ def main():
+     ap.add_argument("--threads", type=int, default=os.cpu_count())
+     ap.add_argument("--gpu", action="store_true", help="self-play evaluates the networks in batches on the GPU (infer_server.py)")
+     ap.add_argument("--parallel", type=int, default=64, help="with --gpu: games played side by side per thread")
++    ap.add_argument("--infer-workers", type=int, default=1, help="with --gpu: infer_server.py --workers")
+     ap.add_argument("--max-minutes", type=float, default=0,
+                     help="stop before starting an iteration once this many minutes have passed since the run first started (0: no limit)")
+     ap.add_argument("--engine", choices=["node", "rust"], default="node",
+@@ -227,7 +228,7 @@ def main():
+ 
+     gpu = []
+     if args.gpu:
+-        server = subprocess.Popen([py, AI / "infer_server.py"], cwd=AI, stdout=subprocess.PIPE, text=True)
++        server = subprocess.Popen([py, AI / "infer_server.py", "--workers", str(args.infer_workers)], cwd=AI, stdout=subprocess.PIPE, text=True)
+         atexit.register(server.kill)
+         ready = server.stdout.readline().split()
+         if not ready or ready[0] != "ready":

@@ -1,0 +1,1020 @@
+Lineage style code (side lineages, user OK 2026-11-21; line stopped 2026-11-22). Diff of the lineage worktree against score-util 92080a4, so it also shows the reverse of the source-choice changes, which the lineage branch never had. Removed 2026-11-23.
+diff --git a/ai/loop.py b/ai/loop.py
+index 6a30e5a..7362837 100644
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -157,8 +157,6 @@ def main():
+     ap.add_argument("--noise", type=float, default=10)
+     ap.add_argument("--c", type=float, help="PUCT exploration constant of every network agent (engine default 1.25)")
+     ap.add_argument("--score", type=float, help="score utility weight of every network agent (engine default 0)")
+-    ap.add_argument("--source-pick", action="store_true",
+-                    help="rust engine: every network agent picks iron/coal/beer sources by its value head (agent option src=1)")
+     ap.add_argument("--temp-moves", type=int, default=20)
+     ap.add_argument("--fast-record", type=float, default=0, help="selfplay: share of fast decisions recorded as value-only samples")
+     ap.add_argument("--value-only", action="store_true", help="train.py: train value/aux on the value-only samples too")
+@@ -172,6 +170,11 @@ def main():
+     ap.add_argument("--league-baseline", default="mcts:sims=100")
+     ap.add_argument("--pool", help="v6: opponent pool config (JSON, see pool_league) replacing the champions + baseline league")
+     ap.add_argument("--league-seats", type=int, default=0, help="selfplay: league seats per league game (0: one or two)")
++    ap.add_argument("--style", default="",
++                    help="side lineage (expert report 2026-11-18 section 3; never the main net): style keys of "
++                         "engine-rs/src/style.rs, e.g. 'bonus=coal.iron.brewery,bonusTile=3', added to the network's "
++                         "own self-play specs and to its league entries, so searches and value targets see the variant "
++                         "result (needs --engine rust)")
+     ap.add_argument("--agent-extra", default="", help="appended to the network's own self-play specs (e.g. ',bonus=brewery,bonusW=1')")
+     ap.add_argument("--obs-beer", action="store_true",
+                     help="v6: extended observation plus beer-economy features (layout level 2); it0 gets zero input weights")
+@@ -226,8 +229,9 @@ def main():
+             raise SystemExit(f"{RUST_SELFPLAY} not found: run `cargo build --release` in engine-rs")
+         if args.league_prob > 0 and args.league_baseline and not args.league_baseline.startswith("az:"):
+             raise SystemExit(f"--engine rust: league baseline {args.league_baseline!r} is not a network; use --league-baseline ''")
+-    if args.source_pick and args.engine != "rust":
+-        sys.exit("--source-pick needs --engine rust")
++    if args.style and args.engine != "rust":
++        raise SystemExit("--style needs --engine rust (style.rs)")
++    style = f",{args.style}" if args.style else ""
+     if args.arch == "entity" and args.engine != "rust":
+         raise SystemExit("--arch entity needs --engine rust (the node engine only runs the MLP)")
+     selfplay_cmd = [str(RUST_SELFPLAY)] if args.engine == "rust" else [NODE, "tools/selfplay.ts"]
+@@ -246,8 +250,7 @@ def main():
+     w = lambda it: run / "weights" / f"it{it:03d}.json"
+     data = lambda it: run / "data" / f"it{it:03d}"
+     az = lambda weights, sims, extra="": (f"az:w={weights},sims={sims}{extra}" + (f",c={args.c}" if args.c is not None else "")
+-                                          + (f",score={args.score}" if args.score is not None else "")
+-                                          + (",src=1" if args.source_pick else ""))
++                                          + (f",score={args.score}" if args.score is not None else ""))
+ 
+     def arena(cand, opp, games, seed, tag):
+         out = r.sh(
+@@ -270,6 +273,8 @@ def main():
+         r.note(f"inference server: {' '.join(ready)}")
+ 
+     pool = None
++    if args.pool and args.style:
++        raise SystemExit("--style with --pool is not supported (pool opponents are other networks)")
+     if args.pool:
+         pool = json.loads(Path(args.pool).read_text(encoding="utf-8"))
+         (run / "pool-config.json").write_text(json.dumps(pool, indent=1, ensure_ascii=False), encoding="utf-8")
+@@ -293,8 +298,8 @@ def main():
+             break
+         # 1. data
+         if it > 0 and not (data(it) / "meta.json").exists():
+-            full = az(w(it - 1), args.full_sims, f",noise={args.noise}") + args.agent_extra
+-            fast = az(w(it - 1), args.fast_sims) + args.agent_extra
++            full = az(w(it - 1), args.full_sims, f",noise={args.noise}{style}") + args.agent_extra
++            fast = az(w(it - 1), args.fast_sims, style) + args.agent_extra
+             weights = []
+             if pool:
+                 league, weights = pool_league(pool, it, run, w, data, az, r)
+@@ -302,7 +307,7 @@ def main():
+                 # league: iteration 0, recent past champions and the baseline, so the network keeps
+                 # beating other styles and not only itself
+                 past = [i for i in promoted if i < it - 1][-args.league_size :]
+-                league = [az(w(i), args.league_sims) for i in sorted({0, *past})] + [args.league_baseline]
++                league = [az(w(i), args.league_sims, style) for i in sorted({0, *past})] + [args.league_baseline]
+             extra = (["--league-weights", ";".join(f"{x:.6f}" for x in weights)] if weights else []) + (
+                 ["--league-seats", args.league_seats] if args.league_seats else [])
+             r.sh(
+diff --git a/engine-rs/src/arena.rs b/engine-rs/src/arena.rs
+index e8184f0..2140a81 100644
+--- a/engine-rs/src/arena.rs
++++ b/engine-rs/src/arena.rs
+@@ -8,7 +8,7 @@ use crate::az::{Evaluation, Next, Search};
+ use crate::data::NUM_SLOTS;
+ use crate::game::{is_sellable, new_game, tile_level, State, Step, Tile, CANAL, MAX_P, RAIL};
+ use crate::rng::{seed_rng, Rng};
+-use crate::selfplay::{js_num, Player, SourcePick};
++use crate::selfplay::{js_num, Player};
+ 
+ pub struct ArenaRecord {
+ 	pub seed: i64,
+@@ -69,8 +69,6 @@ pub struct ArenaTask {
+ 	lost1: [u32; MAX_P],
+ 	canal_end: Option<[Option<Tile>; NUM_SLOTS]>,
+ 	current: Option<(Search, usize)>,
+-	// src=1: the outcomes of a chosen step being scored (seat, canal tiles before the step)
+-	pick: Option<(SourcePick, usize, Option<[Option<Tile>; NUM_SLOTS]>)>,
+ 	t0: std::time::Instant,
+ 	pub record: Option<ArenaRecord>,
+ }
+@@ -100,16 +98,12 @@ impl ArenaTask {
+ 			lost1: [0; MAX_P],
+ 			canal_end: None,
+ 			current: None,
+-			pick: None,
+ 			t0: std::time::Instant::now(),
+ 			record: None,
+ 		}
+ 	}
+ 
+ 	pub fn request(&self) -> &State {
+-		if let Some((sp, _, _)) = &self.pick {
+-			return sp.request().expect("no pending source request");
+-		}
+ 		self.current.as_ref().expect("no pending request").0.request()
+ 	}
+ 
+@@ -120,22 +114,7 @@ impl ArenaTask {
+ 			_ => {}
+ 		}
+ 		let pre = if self.s.era == CANAL { Some(self.s.slots) } else { None };
+-		if self.players[p].opt.src {
+-			if let Some(sp) = SourcePick::start(&self.s, st, self.players[p].opt.score) {
+-				if sp.request().is_some() {
+-					self.pick = Some((sp, p, pre));
+-				} else {
+-					self.s = sp.best();
+-					self.after(pre);
+-				}
+-				return;
+-			}
+-		}
+ 		self.s.apply_step(st);
+-		self.after(pre);
+-	}
+-
+-	fn after(&mut self, pre: Option<[Option<Tile>; NUM_SLOTS]>) {
+ 		if let Some(pre) = pre {
+ 			if self.s.era == RAIL && !self.s.over {
+ 				for t in pre.iter().flatten() {
+@@ -152,31 +131,18 @@ impl ArenaTask {
+ 
+ 	pub fn advance(&mut self, ev: Option<Evaluation>) -> ArenaNext {
+ 		if let Some(ev) = ev {
+-			if let Some((mut sp, p, pre)) = self.pick.take() {
+-				sp.resume(&ev);
+-				if sp.request().is_some() {
+-					self.pick = Some((sp, p, pre));
+-					return ArenaNext::Need { net: self.players[p].net };
+-				}
+-				self.s = sp.best();
+-				self.after(pre);
+-			} else {
+-				let (mut search, p) = self.current.take().expect("unexpected evaluation");
+-				match search.resume(&mut self.rngs[p], ev) {
+-					Next::Need => {
+-						let net = self.players[p].net;
+-						self.current = Some((search, p));
+-						return ArenaNext::Need { net };
+-					}
+-					Next::Done(info) => self.apply(p, info.step),
++			let (mut search, p) = self.current.take().expect("unexpected evaluation");
++			match search.resume(&mut self.rngs[p], ev) {
++				Next::Need => {
++					let net = self.players[p].net;
++					self.current = Some((search, p));
++					return ArenaNext::Need { net };
+ 				}
++				Next::Done(info) => self.apply(p, info.step),
+ 			}
+ 		}
+ 		let mut legal = Vec::with_capacity(128);
+ 		loop {
+-			if let Some((_, p, _)) = &self.pick {
+-				return ArenaNext::Need { net: self.players[*p].net };
+-			}
+ 			if self.s.over {
+ 				let r = self.s.result.as_ref().unwrap();
+ 				let n = self.s.num_players;
+diff --git a/engine-rs/src/az.rs b/engine-rs/src/az.rs
+index 290e5b4..d3fe1e0 100644
+--- a/engine-rs/src/az.rs
++++ b/engine-rs/src/az.rs
+@@ -19,13 +19,13 @@ pub struct AzOpt {
+ 	pub noise_frac: f64,
+ 	pub fpu: f64,
+ 	pub score: f64,
+-	// pick resource sources by the value head after the search (src=1; selfplay.rs / arena.rs)
+-	pub src: bool,
++	// side lineages only (style.rs): terminal values from the variant result
++	pub style: crate::style::Style,
+ }
+ 
+ impl Default for AzOpt {
+ 	fn default() -> Self {
+-		AzOpt { sims: 200, c: 1.25, noise_alpha: 0.0, noise_frac: 0.25, fpu: 0.1, score: 0.0, src: false }
++		AzOpt { sims: 200, c: 1.25, noise_alpha: 0.0, noise_frac: 0.25, fpu: 0.1, score: 0.0, style: crate::style::Style { mask: 0, w: 0.0, tile: 0.0, min_level: 0, merch: 0.0, vp_share: false } }
+ 	}
+ }
+ 
+@@ -397,6 +397,11 @@ impl Search {
+ 						value[q] = r.shares[q];
+ 						margin[q] = (r.vp[q] as f64 - mean) / 20.0;
+ 					}
++					if self.opt.style.active() {
++						let (_, v, m) = crate::style::styled(&self.d, &self.opt.style);
++						value = v;
++						margin = m;
++					}
+ 					crate::prof!(6, self.backup(&value, &margin));
+ 					self.sim += 1;
+ 					break;
+diff --git a/engine-rs/src/bin/trace.rs b/engine-rs/src/bin/trace.rs
+index 2f9d96d..28a9a25 100644
+--- a/engine-rs/src/bin/trace.rs
++++ b/engine-rs/src/bin/trace.rs
+@@ -1,7 +1,5 @@
+ // Same output as engine/tools/rs-trace.ts (without --obs/--det until those are ported).
+-// Usage: trace <games> <seed> [players] [obs] [det] [src]
+-//   src: only print, for every chosen step, the sorted state lines of its resource-source outcomes
+-//   (a JS port prints the same for parity checks)
++// Usage: trace <games> <seed> [players] [obs] [det]
+ 
+ use brass::game::new_game;
+ use brass::rng::{rand_int, seed_rng};
+@@ -15,8 +13,6 @@ fn main() {
+ 	let players: usize = args.get(3).map(|x| x.parse().unwrap()).unwrap_or(4);
+ 	let with_obs = args.iter().any(|a| a == "obs");
+ 	let with_det = args.iter().any(|a| a == "det");
+-	let with_src = args.iter().any(|a| a == "src");
+-	let mut outs = Vec::new();
+ 	let stdout = std::io::stdout();
+ 	let mut out = std::io::BufWriter::new(stdout.lock());
+ 	for g in 0..games {
+@@ -26,17 +22,6 @@ fn main() {
+ 		let mut drng = seed_rng(seed.wrapping_mul(11).wrapping_add(3));
+ 		let mut n = 0;
+ 		while !s.over {
+-			if with_src {
+-				let legal = s.legal_steps();
+-				let i = rand_int(&mut rng, legal.len());
+-				s.source_outcomes(legal[i], &mut outs);
+-				let mut lines: Vec<String> = outs.iter().map(state_line).collect();
+-				lines.sort();
+-				writeln!(out, "g{g} n{n} K {} {}", lines.len(), lines.join("|")).unwrap();
+-				s.apply_step(legal[i]);
+-				n += 1;
+-				continue;
+-			}
+ 			writeln!(out, "g{g} n{n} S {}", state_line(&s)).unwrap();
+ 			let legal = s.legal_steps();
+ 			writeln!(out, "g{g} n{n} L {}", legal.iter().map(step_text).collect::<Vec<_>>().join(" ")).unwrap();
+diff --git a/engine-rs/src/game.rs b/engine-rs/src/game.rs
+index c8f0437..20d51b6 100644
+--- a/engine-rs/src/game.rs
++++ b/engine-rs/src/game.rs
+@@ -1,56 +1,10 @@
+ // Brass: Birmingham rules engine, a port of engine/src/game.ts (same rules, same iteration
+-// orders, same random-number use), for self-play only: legal steps never carry explicit
+-// resource sources (the canonical choice); `source_outcomes` / `apply_step_sources` apply a step
+-// with other legal sources (source choice, selfplay src=1). The state is a fixed-size
++// orders, same random-number use), for self-play only: resource sources are always the
++// canonical choice (legal steps never carry explicit choices). The state is a fixed-size
+ // Copy struct, so cloning is one memcpy.
+ 
+ use crate::data::*;
+ use crate::rng::{seed_rng, shuffle, Rng};
+-use std::cell::{Cell, RefCell};
+-
+-// Explicit resource sources for one apply_step_sources call: every resource decision with more
+-// than one candidate tile (coal ties, iron, beer) takes the next pick and records its candidates.
+-// Active only inside the plan calls of apply_step (SRC_ON), never in legal-step generation.
+-struct SrcCursor {
+-	picks: Vec<u8>,
+-	k: usize,
+-	cands: Vec<Vec<u8>>,
+-	bad: bool,
+-}
+-
+-thread_local! {
+-	static SRC: RefCell<Option<SrcCursor>> = const { RefCell::new(None) };
+-	static SRC_ON: Cell<bool> = const { Cell::new(false) };
+-}
+-
+-// run a plan computation of apply_step with the installed pick list (if any)
+-fn src_scope<T>(f: impl FnOnce() -> T) -> T {
+-	if SRC.with(|c| c.borrow().is_none()) {
+-		return f();
+-	}
+-	SRC_ON.with(|x| x.set(true));
+-	let r = f();
+-	SRC_ON.with(|x| x.set(false));
+-	r
+-}
+-
+-fn src_pick(candidates: &[usize], canonical: usize) -> usize {
+-	SRC.with(|c| {
+-		let mut c = c.borrow_mut();
+-		let cur = c.as_mut().unwrap();
+-		let k = cur.k;
+-		cur.k += 1;
+-		cur.cands.push(candidates.iter().map(|&x| x as u8).collect());
+-		match cur.picks.get(k) {
+-			Some(&pk) if candidates.contains(&(pk as usize)) => pk as usize,
+-			Some(_) => {
+-				cur.bad = true;
+-				canonical
+-			}
+-			None => canonical,
+-		}
+-	})
+-}
+ 
+ pub const CANAL: u8 = 0;
+ pub const RAIL: u8 = 1;
+@@ -215,6 +169,8 @@ pub struct State {
+ 	pub num_era_scores: usize,
+ 	pub over: bool,
+ 	pub result: Option<GameResult>,
++	// merchant beer bonuses taken per seat (style.rs: lineages and statistics; not observed)
++	pub merch_bonus: [u8; MAX_P],
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+@@ -532,6 +488,7 @@ pub fn new_game(num_players: usize, seed: u32) -> State {
+ 		num_era_scores: 0,
+ 		over: false,
+ 		result: None,
++		merch_bonus: [0; MAX_P],
+ 	};
+ 	// ruling 12: deal 8, then one face-down card into each discard pile
+ 	for p in 0..num_players {
+@@ -620,9 +577,6 @@ impl State {
+ 				best = si;
+ 			}
+ 		}
+-		if candidates.len() > 1 && SRC_ON.with(|x| x.get()) {
+-			return src_pick(candidates, best);
+-		}
+ 		best
+ 	}
+ 
+@@ -1221,6 +1175,7 @@ impl State {
+ 	fn apply_sell(&mut self, p: usize, slot: usize, merchant: usize, mbeer: bool, beer: &ResPlan) {
+ 		if mbeer {
+ 			self.merch_beer[merchant] = false;
++			self.merch_bonus[p] = self.merch_bonus[p].saturating_add(1);
+ 			let m = &MERCHANT_SLOTS[merchant];
+ 			let player = &mut self.players[p];
+ 			match m.bonus {
+@@ -1280,7 +1235,7 @@ impl State {
+ 				let sd = &SLOTS[slot];
+ 				let net_ok = self.in_network(p, sd.loc) || !self.has_presence(p);
+ 				assert!(self.players[p].hand.contains(card) && card_allows_build(card, sd.loc, ind, net_ok), "illegal {:?}", step);
+-				let plan = src_scope(|| self.build_core(p, slot, ind, None)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let plan = self.build_core(p, slot, ind, None).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.discard_card(p, card);
+ 				self.spend(p, plan.total);
+ 				self.consume_coal(plan.coal.sources());
+@@ -1298,7 +1253,7 @@ impl State {
+ 			Step::Link { card, link } => {
+ 				let link = link as usize;
+ 				assert!(self.players[p].hand.contains(card), "illegal {:?}", step);
+-				let plan = src_scope(|| self.link_core(p, link)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let plan = self.link_core(p, link).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.discard_card(p, card);
+ 				self.links[link] = p as i8;
+ 				self.spend(p, plan.total);
+@@ -1313,7 +1268,7 @@ impl State {
+ 			Step::Develop { card, ind } => {
+ 				let ind = ind as usize;
+ 				assert!(self.players[p].hand.contains(card), "illegal {:?}", step);
+-				let iron = src_scope(|| self.develop_core(p, ind)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let iron = self.develop_core(p, ind).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.discard_card(p, card);
+ 				self.spend(p, iron.cost);
+ 				self.consume_iron(iron.sources());
+@@ -1324,7 +1279,7 @@ impl State {
+ 			Step::Sell { card, slot, merchant, mbeer } => {
+ 				assert!(self.players[p].hand.contains(card), "illegal {:?}", step);
+ 				let comp = components(&self.links);
+-				let plan = src_scope(|| self.sell_core(p, slot as usize, merchant as usize, mbeer, &comp)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let plan = self.sell_core(p, slot as usize, merchant as usize, mbeer, &comp).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.discard_card(p, card);
+ 				self.apply_sell(p, slot as usize, merchant as usize, mbeer, &plan);
+ 				self.auto_stop();
+@@ -1364,61 +1319,6 @@ impl State {
+ 		}
+ 	}
+ 
+-	// apply_step with explicit resource sources: `picks` are slots for the resource decisions
+-	// that have more than one candidate tile, in order (missing ones: canonical). Returns the
+-	// candidate lists met, or None (state unchanged) when a pick was not a candidate.
+-	pub fn apply_step_sources(&mut self, step: Step, picks: &[u8]) -> Option<Vec<Vec<u8>>> {
+-		let before = *self;
+-		SRC.with(|c| *c.borrow_mut() = Some(SrcCursor { picks: picks.to_vec(), k: 0, cands: Vec::new(), bad: false }));
+-		self.apply_step(step);
+-		let cur = SRC.with(|c| c.borrow_mut().take()).unwrap();
+-		if cur.bad {
+-			*self = before;
+-			return None;
+-		}
+-		Some(cur.cands)
+-	}
+-
+-	// Every distinct outcome of `step` over its legal resource sources (public effect: tiles,
+-	// money, VP, income, markets); out[0] is the canonical one.
+-	pub fn source_outcomes(&self, step: Step, out: &mut Vec<State>) {
+-		out.clear();
+-		let mut s = *self;
+-		let cands = s.apply_step_sources(step, &[]).expect("canonical sources");
+-		out.push(s);
+-		if cands.is_empty() {
+-			return;
+-		}
+-		let mut prefix = Vec::new();
+-		self.source_rec(step, &mut prefix, out);
+-	}
+-
+-	fn source_rec(&self, step: Step, prefix: &mut Vec<u8>, out: &mut Vec<State>) {
+-		let mut s = *self;
+-		let cands = s.apply_step_sources(step, prefix).expect("candidate pick");
+-		if cands.len() <= prefix.len() {
+-			if !out.iter().any(|o| o.same_outcome(&s)) {
+-				out.push(s);
+-			}
+-			return;
+-		}
+-		for c in cands[prefix.len()].clone() {
+-			prefix.push(c);
+-			self.source_rec(step, prefix, out);
+-			prefix.pop();
+-		}
+-	}
+-
+-	fn same_outcome(&self, o: &State) -> bool {
+-		self.slots == o.slots
+-			&& self.coal_market == o.coal_market
+-			&& self.iron_market == o.iron_market
+-			&& (0..self.num_players).all(|q| {
+-				let (a, b) = (&self.players[q], &o.players[q]);
+-				a.money == b.money && a.vp == b.vp && a.income_space == b.income_space
+-			})
+-	}
+-
+ 	fn apply_continuation(&mut self, p: usize, step: Step) {
+ 		let pending = self.pending;
+ 		if step == Step::Stop {
+@@ -1439,7 +1339,7 @@ impl State {
+ 		match (pending, step) {
+ 			(Pending::Rail2, Step::Link2 { link }) => {
+ 				let link = link as usize;
+-				let plan = src_scope(|| self.link2_core(p, link)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let plan = self.link2_core(p, link).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.links[link] = p as i8;
+ 				self.spend(p, plan.total);
+ 				self.consume_coal(plan.coal.sources());
+@@ -1451,7 +1351,7 @@ impl State {
+ 			}
+ 			(Pending::Dev2, Step::Develop2 { ind }) => {
+ 				let ind = ind as usize;
+-				let iron = src_scope(|| self.develop_core(p, ind)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let iron = self.develop_core(p, ind).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.spend(p, iron.cost);
+ 				self.consume_iron(iron.sources());
+ 				self.players[p].mat[ind] += 1;
+@@ -1460,7 +1360,7 @@ impl State {
+ 			}
+ 			(Pending::Sell { .. }, Step::Sell2 { slot, merchant, mbeer }) => {
+ 				let comp = components(&self.links);
+-				let plan = src_scope(|| self.sell_core(p, slot as usize, merchant as usize, mbeer, &comp)).unwrap_or_else(|| panic!("illegal {:?}", step));
++				let plan = self.sell_core(p, slot as usize, merchant as usize, mbeer, &comp).unwrap_or_else(|| panic!("illegal {:?}", step));
+ 				self.apply_sell(p, slot as usize, merchant as usize, mbeer, &plan);
+ 			}
+ 			(Pending::FreeDev { n }, Step::FreeDev { ind }) => {
+diff --git a/engine-rs/src/lib.rs b/engine-rs/src/lib.rs
+index 081a1b9..aebcd59 100644
+--- a/engine-rs/src/lib.rs
++++ b/engine-rs/src/lib.rs
+@@ -9,4 +9,5 @@ pub mod observation;
+ pub mod records;
+ pub mod rng;
+ pub mod selfplay;
++pub mod style;
+ pub mod trace;
+diff --git a/engine-rs/src/records.rs b/engine-rs/src/records.rs
+index c8aefd0..6bb7f2d 100644
+--- a/engine-rs/src/records.rs
++++ b/engine-rs/src/records.rs
+@@ -106,7 +106,9 @@ impl RecordWriter {
+ 		self.pending.push(Sample { obs, me, q: rotated_q(s, me, root_value), tokens: Vec::new(), policy: Vec::new(), value: [0.0; SEATS], aux: [0.0; SEATS], game: 0 });
+ 	}
+ 
+-	pub fn finish_game(&mut self, s: &State, game: i64) {
++	// Value targets: the final shares and VP margins, or with an active style (side lineages,
++	// style.rs) those of the variant result.
++	pub fn finish_game(&mut self, s: &State, game: i64, style: &crate::style::Style) {
+ 		let r = s.result.as_ref().expect("game not over");
+ 		let n = s.num_players;
+ 		let mut mean = 0f64;
+@@ -114,11 +116,22 @@ impl RecordWriter {
+ 			mean += r.vp[q] as f64;
+ 		}
+ 		mean /= n as f64;
++		let mut shares = [0f64; 4];
++		let mut margin = [0f64; 4];
++		for q in 0..n {
++			shares[q] = r.shares[q];
++			margin[q] = (r.vp[q] as f64 - mean) / 20.0;
++		}
++		if style.active() {
++			let (_, v, m) = crate::style::styled(s, style);
++			shares[..n].copy_from_slice(&v[..n]);
++			margin[..n].copy_from_slice(&m[..n]);
++		}
+ 		for mut p in self.pending.drain(..) {
+ 			for k in 0..n {
+ 				let q = (p.me + k) % n;
+-				p.value[k] = r.shares[q] as f32;
+-				p.aux[k] = ((r.vp[q] as f64 - mean) / 20.0) as f32;
++				p.value[k] = shares[q] as f32;
++				p.aux[k] = margin[q] as f32;
+ 			}
+ 			p.game = game as i32;
+ 			self.done.push(p);
+diff --git a/engine-rs/src/selfplay.rs b/engine-rs/src/selfplay.rs
+index 913e28e..8eac0be 100644
+--- a/engine-rs/src/selfplay.rs
++++ b/engine-rs/src/selfplay.rs
+@@ -5,7 +5,7 @@
+ use crate::az::{to_evaluation, AzOpt, Evaluation, Next, Search, SearchInfo};
+ use crate::data::*;
+ use crate::game::{new_game, State, Step, MAX_P};
+-use crate::observation::{determinize, encode_into, obs_size};
++use crate::observation::{encode_into, obs_size};
+ use crate::records::{f32_to_f16, RecordWriter};
+ use crate::rng::{next_u32, seed_rng, Rng};
+ use std::collections::HashMap;
+@@ -29,8 +29,8 @@ pub fn parse_spec(spec: &str) -> Spec {
+ 		let eq = kv.find('=').unwrap_or(kv.len());
+ 		strs.insert(kv[..eq].to_string(), kv[(eq + 1).min(kv.len())..].to_string());
+ 	}
+-	if strs.contains_key("bonus") || strs.contains_key("plan") {
+-		panic!("{spec}: bonus/plan are not supported");
++	if strs.contains_key("plan") {
++		panic!("{spec}: plan is not supported");
+ 	}
+ 	let num = |k: &str, d: f64| strs.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| panic!("{spec}: bad {k}"))).unwrap_or(d);
+ 	let d = AzOpt::default();
+@@ -43,7 +43,14 @@ pub fn parse_spec(spec: &str) -> Spec {
+ 			noise_frac: num("noiseFrac", d.noise_frac),
+ 			fpu: num("fpu", d.fpu),
+ 			score: num("score", d.score),
+-			src: num("src", 0.0) != 0.0,
++			style: crate::style::Style {
++				mask: strs.get("bonus").map(|v| crate::style::parse_mask(v)).unwrap_or(0),
++				w: num("bonusW", if strs.contains_key("bonus") && !strs.contains_key("bonusTile") { 1.0 } else { 0.0 }),
++				tile: num("bonusTile", 0.0),
++				min_level: num("bonusMin", 0.0) as u8,
++				merch: num("bonusMerch", 0.0),
++				vp_share: num("vpShare", 0.0) != 0.0,
++			},
+ 		},
+ 	}
+ }
+@@ -85,6 +92,10 @@ pub struct GameStat {
+ 	pub value_samples: usize,
+ 	pub ms: u128,
+ 	pub league: Vec<(usize, String)>,
++	// per seat (style::features): resource flips, level 2+ flips, pottery flips, merchant bonuses
++	pub feat: Vec<[u32; 4]>,
++	// per seat: flipped tiles on the final board by industry (style::flips)
++	pub flips: Vec<[u32; 6]>,
+ }
+ 
+ impl GameStat {
+@@ -97,8 +108,10 @@ impl GameStat {
+ 			let kv = self.league.iter().map(|(q, s)| format!("\"{q}\":{}", json_str(s))).collect::<Vec<_>>().join(",");
+ 			format!(",\"league\":{{{kv}}}")
+ 		};
++		let feat = self.feat.iter().map(|f| format!("[{},{},{},{}]", f[0], f[1], f[2], f[3])).collect::<Vec<_>>().join(",");
++		let flips = self.flips.iter().map(|f| format!("[{}]", f.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",");
+ 		format!(
+-			"{{\"seed\":{},\"vp\":[{vp}],\"shares\":[{shares}],\"decisions\":{},\"samples\":{},\"valueSamples\":{},\"ms\":{}{league}}}",
++			"{{\"seed\":{},\"vp\":[{vp}],\"shares\":[{shares}],\"decisions\":{},\"samples\":{},\"valueSamples\":{},\"ms\":{}{league},\"feat\":[{feat}],\"flips\":[{flips}]}}",
+ 			self.seed, self.decisions, self.samples, self.value_samples, self.ms
+ 		)
+ 	}
+@@ -166,69 +179,6 @@ fn league_index(job: &Job, u: f64) -> usize {
+ 	}
+ }
+ 
+-// Source choice (agent option src=1): the outcomes of a chosen step over its legal resource
+-// sources, each evaluated by the actor's own network; the best utility wins (value + score x
+-// margin, as in the search), the canonical outcome on ties. An outcome where another player moves
+-// next is evaluated on a copy determinized for the actor (hidden cards redrawn, the same draw for
+-// every outcome), as the search does inside its tree. Same rule as the in-browser player.
+-pub struct SourcePick {
+-	outs: Vec<State>,
+-	evals: Vec<State>,
+-	util: Vec<f64>,
+-	actor: usize,
+-	score: f64,
+-}
+-
+-impl SourcePick {
+-	// None when the step has only one outcome
+-	pub fn start(s: &State, step: Step, score: f64) -> Option<SourcePick> {
+-		let mut outs = Vec::new();
+-		s.source_outcomes(step, &mut outs);
+-		if outs.len() < 2 {
+-			return None;
+-		}
+-		let actor = s.to_move();
+-		let evals = outs
+-			.iter()
+-			.map(|o| if !o.over && o.to_move() != actor { determinize(o, actor, &mut seed_rng(s.rng[0])) } else { *o })
+-			.collect();
+-		let mut p = SourcePick { outs, evals, util: Vec::new(), actor, score };
+-		p.fill_terminal();
+-		Some(p)
+-	}
+-
+-	fn fill_terminal(&mut self) {
+-		while let Some(o) = self.outs.get(self.util.len()) {
+-			let Some(r) = o.result.as_ref().filter(|_| o.over) else { break };
+-			let n = o.num_players;
+-			let mean = r.vp[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+-			let a = self.actor;
+-			self.util.push(r.shares[a] + self.score * (r.vp[a] as f64 - mean) / 20.0);
+-		}
+-	}
+-
+-	// the next outcome to evaluate, None when all are scored
+-	pub fn request(&self) -> Option<&State> {
+-		self.evals.get(self.util.len())
+-	}
+-
+-	pub fn resume(&mut self, ev: &Evaluation) {
+-		let a = self.actor;
+-		self.util.push(ev.value[a] + self.score * ev.aux[a]);
+-		self.fill_terminal();
+-	}
+-
+-	pub fn best(&self) -> State {
+-		let mut b = 0;
+-		for i in 1..self.util.len() {
+-			if self.util[i] > self.util[b] {
+-				b = i;
+-			}
+-		}
+-		self.outs[b]
+-	}
+-}
+-
+ enum Kind {
+ 	League,
+ 	Main { record: bool, me: usize },
+@@ -266,9 +216,7 @@ pub struct GameTask {
+ 	value_samples: usize,
+ 	seat_agent: [i32; MAX_P],
+ 	t0: std::time::Instant,
+-	current: Option<(Search, Kind, Player)>,
+-	// src=1: the outcomes of a chosen step being scored (network index)
+-	pick: Option<(SourcePick, usize)>,
++	current: Option<(Search, Kind, usize)>,
+ 	pub stat: Option<GameStat>,
+ }
+ 
+@@ -308,7 +256,6 @@ impl GameTask {
+ 			seat_agent,
+ 			t0: std::time::Instant::now(),
+ 			current: None,
+-			pick: None,
+ 			stat: None,
+ 		}
+ 	}
+@@ -330,38 +277,18 @@ impl GameTask {
+ 			seat_agent: [-1i32; MAX_P],
+ 			t0: std::time::Instant::now(),
+ 			current: None,
+-			pick: None,
+ 			stat: None,
+ 		}
+ 	}
+ 
+ 	pub fn request(&self) -> &State {
+-		if let Some((sp, _)) = &self.pick {
+-			return sp.request().expect("no pending source request");
+-		}
+ 		self.current.as_ref().expect("no pending request").0.request()
+ 	}
+ 
+-	// Applies a chosen step. With src=1 a step with several resource-source outcomes first has
+-	// them scored (self.pick; advance then returns Need).
+-	fn play(&mut self, step: Step, player: Player) {
+-		if player.opt.src {
+-			if let Some(sp) = SourcePick::start(&self.s, step, player.opt.score) {
+-				if sp.request().is_some() {
+-					self.pick = Some((sp, player.net));
+-				} else {
+-					self.s = sp.best();
+-				}
+-				return;
+-			}
+-		}
+-		self.s.apply_step(step);
+-	}
+-
+-	fn handle(&mut self, info: SearchInfo, kind: Kind, player: Player) {
++	fn handle(&mut self, info: SearchInfo, kind: Kind) {
+ 		match kind {
+ 			Kind::League => {
+-				self.play(info.step, player);
++				self.s.apply_step(info.step);
+ 				self.decisions += 1;
+ 			}
+ 			Kind::Main { record, me } => {
+@@ -375,7 +302,7 @@ impl GameTask {
+ 					self.value_samples += 1;
+ 				}
+ 				let step = if self.decisions < self.job.temp_moves { sample_by_visits(&info.steps, &info.visits, &mut self.rng) } else { info.step };
+-				self.play(step, player);
++				self.s.apply_step(step);
+ 				self.decisions += 1;
+ 			}
+ 		}
+@@ -384,32 +311,20 @@ impl GameTask {
+ 	// Runs the game until it needs an evaluation (resumed with `ev`) or is over.
+ 	pub fn advance(&mut self, seats: &Seats, ev: Option<Evaluation>) -> TaskNext {
+ 		if let Some(ev) = ev {
+-			if let Some((mut sp, net)) = self.pick.take() {
+-				sp.resume(&ev);
+-				if sp.request().is_some() {
+-					self.pick = Some((sp, net));
++			let (mut search, kind, net) = self.current.take().expect("unexpected evaluation");
++			match search.resume(&mut self.rng, ev) {
++				Next::Need => {
++					self.current = Some((search, kind, net));
+ 					return TaskNext::Need { net };
+ 				}
+-				self.s = sp.best();
+-			} else {
+-				let (mut search, kind, player) = self.current.take().expect("unexpected evaluation");
+-				match search.resume(&mut self.rng, ev) {
+-					Next::Need => {
+-						self.current = Some((search, kind, player));
+-						return TaskNext::Need { net: player.net };
+-					}
+-					Next::Done(info) => self.handle(info, kind, player),
+-				}
++				Next::Done(info) => self.handle(info, kind),
+ 			}
+ 		}
+ 		let mut legal = Vec::with_capacity(128);
+ 		loop {
+-			if let Some((_, net)) = &self.pick {
+-				return TaskNext::Need { net: *net };
+-			}
+ 			if self.s.over {
+ 				let before = 0;
+-				self.writer.finish_game(&self.s, self.seed);
++				self.writer.finish_game(&self.s, self.seed, &seats.full.opt.style);
+ 				let r = self.s.result.as_ref().unwrap();
+ 				let n = self.s.num_players;
+ 				let league = (0..n)
+@@ -425,14 +340,14 @@ impl GameTask {
+ 					value_samples: self.value_samples,
+ 					ms: self.t0.elapsed().as_millis(),
+ 					league,
++					feat: crate::style::features(&self.s)[..n].to_vec(),
++					flips: crate::style::flips(&self.s)[..n].to_vec(),
+ 				});
+ 				return TaskNext::Done;
+ 			}
+ 			crate::prof!(10, self.s.legal_steps_into(&mut legal));
+ 			if legal.len() == 1 {
+-				let me = self.s.to_move();
+-				let player = if self.seat_agent[me] >= 0 { seats.league[self.seat_agent[me] as usize] } else { seats.full };
+-				self.play(legal[0], player);
++				self.s.apply_step(legal[0]);
+ 				continue;
+ 			}
+ 			let me = self.s.to_move();
+@@ -445,10 +360,10 @@ impl GameTask {
+ 			let (search, next) = crate::prof!(11, Search::start(&self.s, player.opt));
+ 			match next {
+ 				Next::Need => {
+-					self.current = Some((search, kind, player));
++					self.current = Some((search, kind, player.net));
+ 					return TaskNext::Need { net: player.net };
+ 				}
+-				Next::Done(info) => self.handle(info, kind, player),
++				Next::Done(info) => self.handle(info, kind),
+ 			}
+ 		}
+ 	}
+diff --git a/engine-rs/src/style.rs b/engine-rs/src/style.rs
+new file mode 100644
+index 0000000..8f2bcce
+--- /dev/null
++++ b/engine-rs/src/style.rs
+@@ -0,0 +1,218 @@
++// Style variants of the game result for side lineages (expert report 2026-11-18, section 3):
++// a lineage trains with one of these in every seat, so its searches (terminal values) and its
++// training targets (value shares and VP margins) both see the variant result, and it expects
++// its opponents to play the same way. The real game is unchanged. The main network never gets
++// a style; it only meets the lineages as opponents. Same idea as engine/src/ai/style.ts
++// (bonus, bonusW), plus a flat per-tile bonus, a minimum level, merchant bonuses and VP shares.
++//
++// Spec keys (az:...): bonus=coal.iron.brewery (industries whose flipped tiles count),
++// bonusW (extra VP per VP of such a tile), bonusTile (extra VP per such tile), bonusMin (only
++// tiles of at least this level), bonusMerch (extra VP per merchant beer bonus taken),
++// vpShare=1 (value = each seat's share of the table's VP instead of the win share).
++// Tiles are counted on the final board, i.e. the rail era's tiles (canal tiles above level 1
++// included), as in style.ts.
++
++use crate::game::{income_level, tile_level, State, MAX_P, NUM_INDUSTRIES};
++
++// industry names in spec strings, by industry index (INDUSTRY_SPEC_NAMES in style.ts)
++pub const INDUSTRY_SPEC_NAMES: [&str; NUM_INDUSTRIES] = ["cotton", "coal", "iron", "goods", "pottery", "brewery"];
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Style {
++	pub mask: u8,
++	pub w: f64,
++	pub tile: f64,
++	pub min_level: u8,
++	pub merch: f64,
++	pub vp_share: bool,
++}
++
++impl Style {
++	pub fn active(&self) -> bool {
++		(self.mask != 0 && (self.w != 0.0 || self.tile != 0.0)) || self.merch != 0.0 || self.vp_share
++	}
++}
++
++pub fn parse_mask(names: &str) -> u8 {
++	let mut mask = 0u8;
++	for name in names.split('.').filter(|x| !x.is_empty()) {
++		if name == "all" {
++			mask |= (1 << NUM_INDUSTRIES) - 1;
++			continue;
++		}
++		let i = INDUSTRY_SPEC_NAMES.iter().position(|&x| x == name).unwrap_or_else(|| panic!("unknown bonus industry {name} ({})", INDUSTRY_SPEC_NAMES.join(", ")));
++		mask |= 1 << i;
++	}
++	mask
++}
++
++// Per seat: the style's extra VP on the finished (or current) board.
++pub fn extra_vp(s: &State, st: &Style) -> [f64; MAX_P] {
++	let mut out = [0f64; MAX_P];
++	if st.mask != 0 {
++		for t in s.slots.iter().flatten() {
++			if t.flipped && (st.mask >> t.ty) & 1 == 1 && t.level >= st.min_level {
++				out[t.owner as usize] += st.w * tile_level(t).vp as f64 + st.tile;
++			}
++		}
++	}
++	for p in 0..s.num_players {
++		out[p] += st.merch * s.merch_bonus[p] as f64;
++	}
++	out
++}
++
++// The finished game under the style: (VP, value shares, VP margins (VP - mean) / 20).
++// Shares: winners by the variant VP, then income level, then money (ruling 7), still equal =
++// shared win; with vp_share, each seat's share of the table's variant VP.
++pub fn styled(s: &State, st: &Style) -> ([f64; MAX_P], [f64; MAX_P], [f64; MAX_P]) {
++	let r = s.result.as_ref().expect("game not over");
++	let n = s.num_players;
++	let extra = extra_vp(s, st);
++	let mut vp = [0f64; MAX_P];
++	for p in 0..n {
++		vp[p] = r.vp[p] as f64 + extra[p];
++	}
++	let mut shares = [0f64; MAX_P];
++	if st.vp_share {
++		let total: f64 = vp[..n].iter().map(|v| v.max(0.0)).sum();
++		for p in 0..n {
++			shares[p] = if total > 0.0 { vp[p].max(0.0) / total } else { 1.0 / n as f64 };
++		}
++	} else {
++		let key = |p: usize| (vp[p], income_level(s.players[p].income_space), s.players[p].money);
++		let better = |a: usize, b: usize| key(a).partial_cmp(&key(b)).unwrap() == std::cmp::Ordering::Greater;
++		let mut top = 0;
++		for p in 1..n {
++			if better(p, top) {
++				top = p;
++			}
++		}
++		let winners: Vec<usize> = (0..n).filter(|&p| !better(top, p)).collect();
++		for &p in &winners {
++			shares[p] = 1.0 / winners.len() as f64;
++		}
++	}
++	let mean = vp[..n].iter().sum::<f64>() / n as f64;
++	let mut margin = [0f64; MAX_P];
++	for p in 0..n {
++		margin[p] = (vp[p] - mean) / 20.0;
++	}
++	(vp, shares, margin)
++}
++
++// Per seat, for game statistics (any run, styled or not): [flipped coal/iron/brewery tiles,
++// flipped tiles of level 2+, flipped pottery tiles, merchant beer bonuses taken], final board.
++pub fn features(s: &State) -> [[u32; 4]; MAX_P] {
++	let mut f = [[0u32; 4]; MAX_P];
++	for t in s.slots.iter().flatten() {
++		if !t.flipped {
++			continue;
++		}
++		let o = &mut f[t.owner as usize];
++		let ty = t.ty as usize;
++		if ty == crate::game::COAL || ty == crate::game::IRON || ty == crate::game::BREWERY {
++			o[0] += 1;
++		}
++		if t.level >= 2 {
++			o[1] += 1;
++		}
++		if ty == crate::game::POTTERY {
++			o[2] += 1;
++		}
++	}
++	for p in 0..s.num_players {
++		f[p][3] = s.merch_bonus[p] as u32;
++	}
++	f
++}
++
++// Per seat: flipped tiles on the final board by industry (INDUSTRY_SPEC_NAMES order).
++pub fn flips(s: &State) -> [[u32; NUM_INDUSTRIES]; MAX_P] {
++	let mut f = [[0u32; NUM_INDUSTRIES]; MAX_P];
++	for t in s.slots.iter().flatten() {
++		if t.flipped {
++			f[t.owner as usize][t.ty as usize] += 1;
++		}
++	}
++	f
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++	use crate::game::new_game;
++
++	fn finished(seed: u32) -> State {
++		let mut s = new_game(4, seed);
++		let mut rng = crate::rng::seed_rng(seed + 1);
++		while !s.over {
++			let steps = s.legal_steps();
++			let i = (crate::rng::next_u32(&mut rng) as usize) % steps.len();
++			s.apply_step(steps[i]);
++		}
++		s
++	}
++
++	#[test]
++	fn no_style_reproduces_the_real_result() {
++		for seed in 1..20 {
++			let s = finished(seed);
++			let r = s.result.unwrap();
++			let (vp, shares, _) = styled(&s, &Style::default());
++			for p in 0..4 {
++				assert_eq!(vp[p], r.vp[p] as f64);
++				assert!((shares[p] - r.shares[p]).abs() < 1e-12, "seed {seed}: {:?} vs {:?}", shares, r.shares);
++			}
++		}
++	}
++
++	#[test]
++	fn extra_vp_counts_flipped_tiles_and_merchant_bonuses() {
++		for seed in 1..20 {
++			let s = finished(seed);
++			let all = Style { mask: parse_mask("all"), w: 1.0, ..Default::default() };
++			let e = extra_vp(&s, &all);
++			let mut industry = [0f64; MAX_P];
++			for t in s.slots.iter().flatten() {
++				if t.flipped {
++					industry[t.owner as usize] += tile_level(t).vp as f64;
++				}
++			}
++			assert_eq!(e, industry);
++			let tiles = Style { mask: parse_mask("coal.iron.brewery"), tile: 1.0, ..Default::default() };
++			let merch = Style { merch: 1.0, ..Default::default() };
++			let f = features(&s);
++			let (et, em) = (extra_vp(&s, &tiles), extra_vp(&s, &merch));
++			for p in 0..4 {
++				assert_eq!(et[p], f[p][0] as f64);
++				assert_eq!(em[p], f[p][3] as f64);
++			}
++			let lvl2 = Style { mask: parse_mask("all"), tile: 1.0, min_level: 2, ..Default::default() };
++			let e2 = extra_vp(&s, &lvl2);
++			for p in 0..4 {
++				assert_eq!(e2[p], f[p][1] as f64);
++			}
++		}
++	}
++
++	#[test]
++	fn a_large_bonus_decides_the_winner_and_vp_shares_sum_to_one() {
++		for seed in 1..20 {
++			let s = finished(seed);
++			let st = Style { mask: parse_mask("all"), w: 100.0, ..Default::default() };
++			let e = extra_vp(&s, &st);
++			let (_, shares, margin) = styled(&s, &st);
++			let best = e[..4].iter().cloned().fold(f64::MIN, f64::max);
++			for p in 0..4 {
++				if e[p] < best - 50.0 {
++					assert_eq!(shares[p], 0.0);
++				}
++			}
++			assert!((shares[..4].iter().sum::<f64>() - 1.0).abs() < 1e-12);
++			assert!(margin[..4].iter().sum::<f64>().abs() < 1e-9);
++			let (_, vs, _) = styled(&s, &Style { vp_share: true, ..Default::default() });
++			assert!((vs[..4].iter().sum::<f64>() - 1.0).abs() < 1e-12);
++		}
++	}
++}

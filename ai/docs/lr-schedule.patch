@@ -1,0 +1,49 @@
+diff --git a/ai/loop.py b/ai/loop.py
+index 985aaf3..67ba301 100644
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -177,6 +177,9 @@ def main():
+                     help="with --init-weights: give it the extended observation layout first (extend_net.py, same outputs)")
+     ap.add_argument("--epochs", type=float, default=2)
+     ap.add_argument("--max-regress", type=float, help="train.py: keep the final weights unless validation is worse by more")
++    ap.add_argument("--finetune-lr", type=float, help="train.py: learning rate of each iteration's training (train.py default 3e-4)")
++    ap.add_argument("--lr-sched", choices=["onecycle", "const"],
++                    help="train.py: onecycle (default: warm-up and anneal again every iteration) or const")
+     ap.add_argument("--hidden", type=int, default=256)
+     ap.add_argument("--blocks", type=int, default=3)
+     ap.add_argument("--eval-games", type=int, default=300)
+@@ -319,6 +322,10 @@ def main():
+                     cmd += ["--max-regress", args.max_regress]
+                 if args.value_only:
+                     cmd += ["--value-only"]
++                if args.finetune_lr is not None:
++                    cmd += ["--finetune-lr", args.finetune_lr]
++                if args.lr_sched:
++                    cmd += ["--lr-sched", args.lr_sched]
+             if cmd:
+                 cmd += ["--out", w(it), "--hidden", args.hidden, "--blocks", args.blocks, "--seed", it,
+                         "--metrics", run / "weights" / f"it{it:03d}.metrics.json"]
+diff --git a/ai/train.py b/ai/train.py
+index 9a3b050..9faed33 100644
+--- a/ai/train.py
++++ b/ai/train.py
+@@ -133,6 +133,8 @@ def main():
+     ap.add_argument("--batch", type=int, default=1024)
+     ap.add_argument("--lr", type=float, default=1e-3)
+     ap.add_argument("--finetune-lr", type=float, default=3e-4, help="learning rate when starting from --init")
++    ap.add_argument("--lr-sched", choices=["onecycle", "const"], default="onecycle",
++                    help="onecycle: warm up to the learning rate and anneal within this run; const: the same rate every step")
+     ap.add_argument("--q-weight", type=float, default=0.5)
+     ap.add_argument("--aux-weight", type=float, default=0.25)
+     ap.add_argument("--value-weight", type=float, default=0.3)
+@@ -175,7 +177,9 @@ def main():
+     lr = args.finetune_lr if args.init else args.lr
+     steps = max(1, int(args.epochs * len(train_idx) / args.batch))
+     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.wd)
+-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
++    sched = (torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1) if args.lr_sched == "onecycle"
++             else torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0))
++    print(f"learning rate {lr:g}, schedule {args.lr_sched}")
+ 
+     # early stopping: each game's positions share one outcome, so the value head can
+     # memorise games; keep the checkpoint with the best validation loss

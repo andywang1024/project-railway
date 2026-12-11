@@ -1,0 +1,185 @@
+--- a/engine/tools/agents.ts
++++ b/engine/tools/agents.ts
+@@ -2,6 +2,7 @@
+ // whose weights are read from disk (once per thread).
+ //   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0]
+ //      [,bonus=brewery.cotton,bonusW=1]   (v6 style opponents: scoring variant, src/ai/style.ts)
++//      [,plan=iron|res]                   (v6 plan opponents: fixed plan over the search, plans.ts)
+ //   az-policy:w=<weights.json>   (the network's prior alone, no search)
+ //   jsb[:v=v20261010]            (external heuristic AI, see ext-jsb.ts)
+ 
+@@ -13,6 +14,7 @@
+ import { parseBonusTypes } from "../src/ai/style.ts";
+ import { obsLayoutHash } from "../src/observation.ts";
+ import { jsbAgent } from "./ext-jsb.ts";
++import { checkPlan, planPick } from "./plans.ts";
+ 
+ const nets = new Map<string, Net>();
+ 
+@@ -58,7 +60,7 @@
+ }
+ 
+ // The weights and search options of an "az:..." spec, null for any other agent.
+-export function azSpec(spec: string): { w: string; opt: AzOptions } | null {
++export function azSpec(spec: string): { w: string; opt: AzOptions; plan?: string } | null {
+ 	const { name, opts, strs } = parseSpec(spec);
+ 	if (name !== "az") {
+ 		return null;
+@@ -77,6 +79,7 @@
+ 			score: opts.score ?? AZ_DEFAULTS.score,
+ 			...(strs.bonus ? { bonus: { types: parseBonusTypes(strs.bonus), w: opts.bonusW ?? 1 } } : {}),
+ 		},
++		...(strs.plan ? { plan: (checkPlan(strs.plan), strs.plan) } : {}),
+ 	};
+ }
+ 
+@@ -92,5 +95,14 @@
+ 		return policyAgent(netEvaluator(netFor(strs.w)));
+ 	}
+ 	const az = azSpec(spec);
+-	return az ? azAgent(netEvaluator(netFor(az.w)), az.opt) : makeBaseAgent(spec);
++	if (!az) {
++		return makeBaseAgent(spec);
++	}
++	const agent = azAgent(netEvaluator(netFor(az.w)), az.opt);
++	const plan = az.plan;
++	if (!plan || !agent.search) {
++		return agent;
++	}
++	const search = agent.search;
++	return { ...agent, name: `${agent.name}+${plan}`, choose: (s, rng) => planPick(s, search(s, rng), plan) };
+ }
+--- a/engine/tools/gpu.ts
++++ b/engine/tools/gpu.ts
+@@ -13,6 +13,7 @@
+ import { OBS_EXT_SIZE, OBS_SIZE, encodeObservation } from "../src/observation.ts";
+ import type { RngState } from "../src/rng.ts";
+ import { azSpec, makeAgent, netFor } from "./agents.ts";
++import { planPick } from "./plans.ts";
+ 
+ const SEATS = 4;
+ 
+@@ -26,7 +27,7 @@
+ 
+ // A seat's player: a network search, evaluated by whoever drives the generators below, or
+ // any other agent, which plays on its own.
+-export type Player = { net: number; opt: AzOptions } | { agent: Agent };
++export type Player = { net: number; opt: AzOptions; plan?: string } | { agent: Agent };
+ 
+ // The players of agent specs; the networks they use are numbered in `nets`.
+ export class Players {
+@@ -40,7 +41,7 @@
+ 		if (!this.nets.includes(az.w)) {
+ 			this.nets.push(az.w);
+ 		}
+-		return { net: this.nets.indexOf(az.w), opt: az.opt };
++		return { net: this.nets.indexOf(az.w), opt: az.opt, ...(az.plan ? { plan: az.plan } : {}) };
+ 	}
+ }
+ 
+@@ -57,7 +58,11 @@
+ }
+ 
+ export function* choose(p: Player, s: GameState, rng: RngState): Generator<EvalRequest, Step, Evaluation> {
+-	return "agent" in p ? p.agent.choose(s, rng) : ((yield* search(p, s, rng)) as SearchInfo).step;
++	if ("agent" in p) {
++		return p.agent.choose(s, rng);
++	}
++	const info = (yield* search(p, s, rng)) as SearchInfo;
++	return p.plan ? planPick(s, info, p.plan) : info.step;
+ }
+ 
+ // Drives a game generator with the networks evaluated on this thread.
+--- /dev/null
++++ b/engine/tools/plans.ts
+@@ -0,0 +1,90 @@
++// v6 plan opponents: a fixed plan layered over the network search, modelled on the external
++// bots' canal play (develop past the level-1 tiles, then build level-2+ resource industries
++// that other players consume and that score in both eras). Only for OPPONENTS; the main
++// network is never constrained. The search still runs at every decision; the plan overrides
++// the step only when one of its moves is legal (taking, among those, the one the search
++// visited most), so cards, sources, sales and everything else stay the network's choice.
++// Moves are forced only while the draw deck is not empty and there is no shortfall.
++//
++//   iron: Canal era: develop Iron Works until the next tile is level 2 or higher, then build
++//         Iron Works whenever legal until the player has 3 on the board.
++//   res:  iron, plus: a second develop after the iron goal goes to Coal Mines, then Breweries,
++//         while their next tile is level 1; in the Rail era, build Coal Mines whenever legal
++//         until the player has 3 on the board.
++//
++// Spec: az:w=...,plan=iron|res (tools/agents.ts); works on the CPU and in the GPU arena.
++
++import type { SearchInfo } from "../src/ai/agents.ts";
++import { BREWERY, COAL, IRON, MAT } from "../src/data.ts";
++import { CANAL, type GameState, RAIL, type Step, legalSteps, toMove } from "../src/game.ts";
++
++export const PLANS = ["iron", "res"] as const;
++
++export function checkPlan(plan: string): void {
++	if (!(PLANS as readonly string[]).includes(plan)) {
++		throw new Error(`unknown plan ${plan} (have ${PLANS.join(", ")})`);
++	}
++}
++
++function nextLevel(s: GameState, p: number, ind: number): number {
++	const stack = MAT[ind] as readonly { level: number }[];
++	return stack[(s.players[p] as { mat: number[] }).mat[ind] as number]?.level ?? 99;
++}
++
++function onBoard(s: GameState, p: number, ind: number): number {
++	return s.slots.filter((t) => t && t.owner === p && t.type === ind).length;
++}
++
++const isDev = (st: Step) => st.a === "develop" || st.a === "develop2" || st.a === "freeDev";
++
++// The plan's moves among the legal steps; empty = no override.
++export function planMoves(s: GameState, legal: readonly Step[], plan: string): Step[] {
++	if (s.shortfall.length > 0 || s.deck.length === 0) {
++		return [];
++	}
++	const p = toMove(s);
++	const of = (ind: number, f: (st: Step) => boolean) => legal.filter((st) => f(st) && "ind" in st && st.ind === ind);
++	if (s.era === CANAL) {
++		if (nextLevel(s, p, IRON) < 2) {
++			return of(IRON, isDev);
++		}
++		if (plan === "res" && s.pending?.k === "dev2") {
++			for (const ind of [COAL, BREWERY]) {
++				if (nextLevel(s, p, ind) < 2) {
++					const m = of(ind, isDev);
++					if (m.length > 0) {
++						return m;
++					}
++				}
++			}
++		}
++		if (onBoard(s, p, IRON) < 3) {
++			return of(IRON, (st) => st.a === "build");
++		}
++		return [];
++	}
++	if (plan === "res" && s.era === RAIL && onBoard(s, p, COAL) < 3) {
++		return of(COAL, (st) => st.a === "build");
++	}
++	return [];
++}
++
++const key = (st: Step) => JSON.stringify(st);
++
++// The step to play after a search: the search's own pick, or the plan move it visited most.
++export function planPick(s: GameState, info: SearchInfo, plan: string): Step {
++	const forced = planMoves(s, legalSteps(s), plan);
++	if (forced.length === 0) {
++		return info.step;
++	}
++	const wanted = new Set(forced.map(key));
++	let best = forced[0] as Step;
++	let bestN = -1;
++	info.steps.forEach((st, i) => {
++		if (wanted.has(key(st)) && (info.visits[i] as number) > bestN) {
++			bestN = info.visits[i] as number;
++			best = st;
++		}
++	});
++	return best;
++}

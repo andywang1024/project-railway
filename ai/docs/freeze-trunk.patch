@@ -1,0 +1,31 @@
+diff --git a/ai/train.py b/ai/train.py
+--- a/ai/train.py
++++ b/ai/train.py
+@@ -147,6 +147,8 @@ def main():
+                     help="keep the final weights unless their validation score is worse than the start by more than this")
+     ap.add_argument("--holdout", type=float, default=0.05)
+     ap.add_argument("--value-only", action="store_true", help="train the value and auxiliary heads on the value-only samples too")
++    ap.add_argument("--freeze-trunk", action="store_true",
++                    help="train only the value and auxiliary heads (trunk and policy head stay as --init)")
+     ap.add_argument("--no-pin", action="store_true", help="keep large observation sets in ordinary (not pinned) host memory")
+     ap.add_argument("--seed", type=int, default=0)
+     ap.add_argument("--metrics")
+@@ -180,7 +182,17 @@ def main():
+             print("init weights have a different architecture, starting fresh")
+     lr = args.finetune_lr if args.init else args.lr
+     steps = max(1, int(args.epochs * len(train_idx) / args.batch))
+-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.wd)
++    params = model.parameters()
++    if args.freeze_trunk:
++        if not args.init:
++            raise SystemExit("--freeze-trunk needs --init")
++        for p in model.parameters():
++            p.requires_grad_(False)
++        params = [*model.value.parameters(), *model.aux.parameters()]
++        for p in params:
++            p.requires_grad_(True)
++        print("trunk and policy head frozen: training the value and auxiliary heads only")
++    opt = torch.optim.AdamW(params, lr=lr, weight_decay=args.wd)
+     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
+ 
+     # early stopping: each game's positions share one outcome, so the value head can

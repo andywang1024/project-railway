@@ -1,0 +1,1274 @@
+--- a/engine/src/game.ts
++++ b/engine/src/game.ts
+@@ -144,14 +144,16 @@
+ // Resource sources in explicit choices: a slot index, or -1 for the market.
+ export const MARKET = -1;
+ 
++// `src` (only on steps from legalSteps(s, true) that have alternatives): what the chosen
++// sources mean, one entry per cube taken from a tile (sourceCode); not read by applyStep.
+ export type Step =
+-	| { a: "build"; card: number; slot: number; ind: number; coal?: number[]; iron?: number[] }
+-	| { a: "link"; card: number; link: number; coal?: number[] }
+-	| { a: "link2"; link: number; coal?: number[]; beer?: number[] }
+-	| { a: "develop"; card: number; ind: number; iron?: number[] }
+-	| { a: "develop2"; ind: number; iron?: number[] }
+-	| { a: "sell"; card: number; slot: number; merchant: number; mbeer: boolean; beer?: number[] }
+-	| { a: "sell2"; slot: number; merchant: number; mbeer: boolean; beer?: number[] }
++	| { a: "build"; card: number; slot: number; ind: number; coal?: number[]; iron?: number[]; src?: number[] }
++	| { a: "link"; card: number; link: number; coal?: number[]; src?: number[] }
++	| { a: "link2"; link: number; coal?: number[]; beer?: number[]; src?: number[] }
++	| { a: "develop"; card: number; ind: number; iron?: number[]; src?: number[] }
++	| { a: "develop2"; ind: number; iron?: number[]; src?: number[] }
++	| { a: "sell"; card: number; slot: number; merchant: number; mbeer: boolean; beer?: number[]; src?: number[] }
++	| { a: "sell2"; slot: number; merchant: number; mbeer: boolean; beer?: number[]; src?: number[] }
+ 	| { a: "freeDev"; ind: number }
+ 	| { a: "loan"; card: number }
+ 	| { a: "scout"; cards: number[] }
+@@ -472,13 +474,16 @@
+ 
+ // Ruling 3: nearest connected unflipped mine (any owner), ties chosen by the player, then
+ // the next nearest; only if no mine is connected, the market via a connected merchant.
++// In every plan below, an undefined entry of `choice` takes the canonical source, and
++// `alts` (if given) receives each cube's valid sources (sourceAlternatives).
+ function planCoal(
+ 	s: GameState,
+ 	p: number,
+ 	starts: readonly number[],
+ 	n: number,
+-	choice: readonly number[] | undefined,
++	choice: readonly (number | undefined)[] | undefined,
+ 	taken: Map<number, number>,
++	alts?: number[][],
+ ): ResourcePlan | null {
+ 	const plan: ResourcePlan = { src: [], cost: 0 };
+ 	if (n === 0) {
+@@ -510,7 +515,8 @@
+ 					}
+ 				}
+ 			}
+-			const pick = choice ? (choice[i] as number) : canonical(s, p, tied);
++			alts?.push(tied);
++			const pick = choice?.[i] ?? canonical(s, p, tied);
+ 			if (!tied.includes(pick)) {
+ 				return null;
+ 			}
+@@ -520,9 +526,10 @@
+ 			if (!merchantReachable(dist)) {
+ 				return null;
+ 			}
+-			if (choice && choice[i] !== MARKET) {
++			if (choice && choice[i] !== undefined && choice[i] !== MARKET) {
+ 				return null;
+ 			}
++			alts?.push([MARKET]);
+ 			plan.cost += coalPrice(market);
+ 			if (market > 0) {
+ 				market--;
+@@ -538,8 +545,9 @@
+ 	s: GameState,
+ 	p: number,
+ 	n: number,
+-	choice: readonly number[] | undefined,
++	choice: readonly (number | undefined)[] | undefined,
+ 	taken: Map<number, number>,
++	alts?: number[][],
+ ): ResourcePlan | null {
+ 	const plan: ResourcePlan = { src: [], cost: 0 };
+ 	if (n === 0) {
+@@ -558,16 +566,18 @@
+ 			}
+ 		}
+ 		if (works.length > 0) {
+-			const pick = choice ? (choice[i] as number) : canonical(s, p, works);
++			alts?.push(works);
++			const pick = choice?.[i] ?? canonical(s, p, works);
+ 			if (!works.includes(pick)) {
+ 				return null;
+ 			}
+ 			taken.set(pick, (taken.get(pick) ?? 0) + 1);
+ 			plan.src.push(pick);
+ 		} else {
+-			if (choice && choice[i] !== MARKET) {
++			if (choice && choice[i] !== undefined && choice[i] !== MARKET) {
+ 				return null;
+ 			}
++			alts?.push([MARKET]);
+ 			plan.cost += ironPrice(market);
+ 			if (market > 0) {
+ 				market--;
+@@ -585,8 +595,9 @@
+ 	loc: number,
+ 	comp: Int8Array,
+ 	n: number,
+-	choice: readonly number[] | undefined,
++	choice: readonly (number | undefined)[] | undefined,
+ 	taken: Map<number, number>,
++	alts?: number[][],
+ ): number[] | null {
+ 	if (choice && choice.length !== n) {
+ 		return null;
+@@ -606,7 +617,8 @@
+ 		if (usable.length === 0) {
+ 			return null;
+ 		}
+-		const pick = choice ? (choice[i] as number) : canonical(s, p, usable);
++		alts?.push(usable);
++		const pick = choice?.[i] ?? canonical(s, p, usable);
+ 		if (!usable.includes(pick)) {
+ 			return null;
+ 		}
+@@ -918,7 +930,14 @@
+ 	}
+ }
+ 
+-export function legalSteps(s: GameState): Step[] {
++// With `sources`, a step whose resource sources leave real choices (see
++// sourceAlternatives) is listed once per distinct choice instead of with the canonical one.
++export function legalSteps(s: GameState, sources = false): Step[] {
++	const out = canonicalSteps(s);
++	return sources ? withSources(s, out) : out;
++}
++
++function canonicalSteps(s: GameState): Step[] {
+ 	if (s.over) {
+ 		return [];
+ 	}
+@@ -1053,6 +1072,193 @@
+ 	}
+ 	return out;
+ }
++
++// ---------------------------------------------------------------------------
++// Resource source choices (legalSteps(s, true)). Where several tiles are valid sources
++// (ruling 3 ties, iron works, breweries), whose cube is taken matters only through its
++// owner and through the last cube flipping the tile; choices that agree on both are merged.
++// ---------------------------------------------------------------------------
++
++// One cube taken from a tile, as the policy sees it: the resource (0 coal, 1 iron, 2 beer),
++// the tile owner relative to the player (0 = self, 1 = next seat, ...) and whether it is the
++// tile's last cube.
++export const SOURCE_CODES = 3 * 4 * 2;
++
++function sourceCode(res: number, rel: number, flips: boolean): number {
++	return (res * 4 + rel) * 2 + (flips ? 1 : 0);
++}
++
++interface SourceChoice {
++	src: number[];
++	codes: number[];
++}
++
++// The distinct choices for one resource of a step: `run` plans its n cubes with a partial
++// choice (undefined = canonical) and reports each cube's valid sources; the canonical
++// choice comes first.
++function resourceChoices(s: GameState, p: number, res: number, n: number, run: (choice: (number | undefined)[], alts: number[][]) => number[] | null): SourceChoice[] {
++	const describe = (src: number[]): SourceChoice => {
++		const taken = new Map<number, number>();
++		const codes: number[] = [];
++		for (const si of src) {
++			if (si === MARKET) {
++				continue;
++			}
++			const t = s.slots[si] as Tile;
++			const k = (taken.get(si) ?? 0) + 1;
++			taken.set(si, k);
++			codes.push(sourceCode(res, (t.owner - p + s.numPlayers) % s.numPlayers, t.cubes - k === 0));
++		}
++		codes.sort((a, b) => a - b);
++		return { src, codes };
++	};
++	const canonicalAlts: number[][] = [];
++	const canonicalSrc = run(new Array(n).fill(undefined), canonicalAlts);
++	if (!canonicalSrc) {
++		return [];
++	}
++	const out = [describe(canonicalSrc)];
++	// one valid source for each cube: there is nothing to choose (with one cube, the alts
++	// are already all the choices)
++	if (canonicalAlts.every((a) => a.length <= 1) || (n === 1 && new Set(canonicalAlts[0]?.map((si) => describe([si]).codes[0])).size <= 1)) {
++		return out;
++	}
++	const seen = new Set([out[0]?.codes.join(",")]);
++	const rec = (prefix: number[]): void => {
++		if (prefix.length === n) {
++			const c = describe(prefix);
++			const key = c.codes.join(",");
++			if (!seen.has(key)) {
++				seen.add(key);
++				out.push(c);
++			}
++			return;
++		}
++		const alts: number[][] = [];
++		const choice: (number | undefined)[] = [...prefix, ...new Array(n - prefix.length).fill(undefined)];
++		if (!run(choice, alts)) {
++			return;
++		}
++		for (const si of alts[prefix.length] ?? []) {
++			rec([...prefix, si]);
++		}
++	};
++	rec([]);
++	return out;
++}
++
++// The variants of a legal step, one per distinct choice of sources (null: no real choice).
++function sourceVariants(s: GameState, p: number, st: Step, comps: () => Int8Array): Partial<Record<"coal" | "iron" | "beer", number[]> & { src: number[] }>[] | null {
++	const parts: { field: "coal" | "iron" | "beer"; choices: SourceChoice[] }[] = [];
++	const add = (field: "coal" | "iron" | "beer", res: number, n: number, run: (choice: (number | undefined)[], alts: number[][]) => number[] | null) => {
++		if (n > 0) {
++			parts.push({ field, choices: resourceChoices(s, p, res, n, run) });
++		}
++	};
++	switch (st.a) {
++		case "build": {
++			const tile = nextTile(s, p, st.ind) as TileLevel;
++			const loc = (SLOTS[st.slot] as { loc: number }).loc;
++			add("coal", 0, tile.coal, (c, alts) => planCoal(s, p, [loc], tile.coal, c, new Map(), alts)?.src ?? null);
++			add("iron", 1, tile.iron, (c, alts) => planIron(s, p, tile.iron, c, new Map(), alts)?.src ?? null);
++			break;
++		}
++		case "link":
++		case "link2": {
++			if (s.era === CANAL) {
++				return null;
++			}
++			const ld = LINKS[st.link] as { ends: readonly number[] };
++			// ruling 3: the link counts as connected for its own coal
++			const withLink = <T>(f: () => T): T => {
++				s.links[st.link] = p;
++				try {
++					return f();
++				} finally {
++					s.links[st.link] = -1;
++				}
++			};
++			add("coal", 0, 1, (c, alts) => withLink(() => planCoal(s, p, ld.ends, 1, c, new Map(), alts)?.src ?? null));
++			if (st.a === "link2") {
++				add("beer", 2, 1, (c, alts) => withLink(() => planBeer(s, p, ld.ends[0] as number, components(s), 1, c, new Map(), alts)));
++			}
++			break;
++		}
++		case "develop":
++		case "develop2":
++			add("iron", 1, 1, (c, alts) => planIron(s, p, 1, c, new Map(), alts)?.src ?? null);
++			break;
++		case "sell":
++		case "sell2": {
++			const t = s.slots[st.slot] as Tile;
++			const loc = (SLOTS[st.slot] as { loc: number }).loc;
++			const comp = comps();
++			const need = tileLevel(t).beer - (st.mbeer ? 1 : 0);
++			add("beer", 2, need, (c, alts) => planBeer(s, p, loc, comp, need, c, new Map(), alts));
++			break;
++		}
++		default:
++			return null;
++	}
++	if (parts.every((x) => x.choices.length <= 1)) {
++		return null;
++	}
++	let variants: Partial<Record<"coal" | "iron" | "beer", number[]> & { src: number[] }>[] = [{ src: [] }];
++	for (const part of parts) {
++		variants = variants.flatMap((v) => part.choices.map((c) => ({ ...v, [part.field]: c.src, src: [...(v.src as number[]), ...c.codes] })));
++	}
++	for (const v of variants) {
++		(v.src as number[]).sort((a, b) => a - b);
++	}
++	return variants;
++}
++
++// legalSteps with every step that has a real choice of sources replaced by its variants.
++function withSources(s: GameState, steps: Step[]): Step[] {
++	const p = toMove(s);
++	// the sources do not depend on the card: one look per target
++	const cache = new Map<string, ReturnType<typeof sourceVariants>>();
++	let comp: Int8Array | null = null;
++	const comps = () => (comp ??= components(s));
++	const out: Step[] = [];
++	for (const st of steps) {
++		let key: string | null = null;
++		switch (st.a) {
++			case "build":
++				key = `b${st.slot}|${st.ind}`;
++				break;
++			case "link":
++			case "link2":
++				key = `${st.a}${st.link}`;
++				break;
++			case "develop":
++			case "develop2":
++				key = `d${st.ind}`;
++				break;
++			case "sell":
++			case "sell2":
++				key = `s${st.slot}|${st.merchant}|${st.mbeer}`;
++				break;
++		}
++		if (key === null) {
++			out.push(st);
++			continue;
++		}
++		let vs = cache.get(key);
++		if (vs === undefined) {
++			vs = sourceVariants(s, p, st, comps);
++			cache.set(key, vs);
++		}
++		if (!vs) {
++			out.push(st);
++			continue;
++		}
++		for (const v of vs) {
++			out.push({ ...st, ...v } as Step);
++		}
++	}
++	return out;
++}
+ 
+ // ---------------------------------------------------------------------------
+ // Applying steps
+--- a/engine/src/encoding.ts
++++ b/engine/src/encoding.ts
+@@ -18,10 +18,13 @@
+ //   stop       TYPE
+ //
+ // Resource sources are not encoded: the engine's canonical choice is used (ruling 3 only
+-// leaves real choices on ties; exposing them is a later option, see the doc).
++// leaves real choices on ties). Optionally (legalSteps(s, true), networks with the source
++// layer) a step with a real choice of sources is listed once per choice, and each cube it
++// takes from a tile adds a token on the source layer (after the layers above, see
++// sourceCode in game.ts): SOURCE_POLICY_SIZE outputs in all, up to MAX_TOKENS_SOURCES.
+ 
+ import { CARDS, LINKS, NUM_INDUSTRIES, NUM_MERCHANT_SLOTS, SLOTS } from "./data.ts";
+-import type { Step } from "./game.ts";
++import { SOURCE_CODES, type Step } from "./game.ts";
+ 
+ export const ACTION_VERSION = 1;
+ 
+@@ -81,8 +84,13 @@
+ // The policy network outputs all layers concatenated: layer l starts at LAYER_OFFSETS[l].
+ export const LAYER_OFFSETS: readonly number[] = LAYER_SIZES.map((_, l) => LAYER_SIZES.slice(0, l).reduce((a, b) => a + b, 0));
+ export const POLICY_SIZE = LAYER_SIZES.reduce((a, b) => a + b, 0);
++// the optional source layer comes after all others
++export const LAYER_SOURCE = LAYER_SIZES.length;
++export const SOURCE_POLICY_SIZE = POLICY_SIZE + SOURCE_CODES;
+ // Longest token sequence of any step (scout and sell).
+ export const MAX_TOKENS = 4;
++// with source tokens: a build's three plus up to two coal and two iron cubes
++export const MAX_TOKENS_SOURCES = 7;
+ 
+ export interface Token {
+ 	layer: number;
+@@ -102,6 +110,12 @@
+ }
+ 
+ export function stepTokens(step: Step): Token[] {
++	const base = baseTokens(step);
++	const src = "src" in step ? step.src : undefined;
++	return src ? [...base, ...src.map((index) => ({ layer: LAYER_SOURCE, index }))] : base;
++}
++
++function baseTokens(step: Step): Token[] {
+ 	const t = typeToken(step.a);
+ 	switch (step.a) {
+ 		case "build": {
+@@ -199,15 +213,72 @@
+ 
+ // A step's tokens as indices into the concatenated policy output.
+ export function flatTokens(step: Step): number[] {
+-	return stepTokens(step).map((t) => (LAYER_OFFSETS[t.layer] as number) + t.index);
++	return stepTokens(step).map((t) => (t.layer === LAYER_SOURCE ? POLICY_SIZE : (LAYER_OFFSETS[t.layer] as number)) + t.index);
++}
++
++function baseKey(step: Step): number {
++	let k = 0;
++	for (const t of baseTokens(step)) {
++		k = k * (POLICY_SIZE + 1) + (LAYER_OFFSETS[t.layer] as number) + t.index + 1;
++	}
++	return k;
+ }
+ 
+ // A number that identifies a step among the legal steps of any position (the token
+-// sequence is unique, see decisionTree); used to key search-tree edges.
++// sequence is unique, see decisionTree); used to key search-tree edges. Steps with source
++// tokens get negative keys: base part times the (sorted, at most 4) source codes.
+ export function stepKey(step: Step): number {
++	const src = "src" in step ? step.src : undefined;
++	if (!src) {
++		return baseKey(step);
++	}
+ 	let k = 0;
+-	for (const f of flatTokens(step)) {
+-		k = k * (POLICY_SIZE + 1) + f + 1;
++	for (const c of src) {
++		k = k * (SOURCE_CODES + 1) + c + 1;
+ 	}
+-	return k;
++	return -(baseKey(step) * (SOURCE_CODES + 1) ** 4 + k);
++}
++
++// Prior correction for source variants (subtracted from their logits). The k variants of
++// one step share its base tokens, and a network that does not tell them apart (zero source
++// logits) still gives the step the prior it had as one canonical step: split evenly (each
++// -log k), or with `eps`, 1 - eps for the canonical variant (the first one listed) and eps
++// for the others together. null when no step has variants.
++export function sourceLogK(steps: readonly Step[], eps: number | null = null): Float64Array | null {
++	if (!steps.some((st) => "src" in st && st.src)) {
++		return null;
++	}
++	const count = new Map<number, number>();
++	const keys = steps.map((st) => ("src" in st && st.src ? baseKey(st) : null));
++	for (const k of keys) {
++		if (k !== null) {
++			count.set(k, (count.get(k) ?? 0) + 1);
++		}
++	}
++	const seen = new Set<number>();
++	return Float64Array.from(keys, (k) => {
++		if (k === null) {
++			return 0;
++		}
++		const n = count.get(k) as number;
++		const first = !seen.has(k);
++		seen.add(k);
++		if (eps === null) {
++			return Math.log(n);
++		}
++		return first ? -Math.log(1 - eps) : -Math.log(eps / (n - 1));
++	});
++}
++
++// The prior logit of each step: its tokens' logits summed (a network without the source
++// layer reads 0 for source tokens), minus the source-variant correction.
++export function stepLogits(steps: readonly Step[], policy: ArrayLike<number>, eps: number | null = null): Float64Array {
++	const logk = sourceLogK(steps, eps);
++	return Float64Array.from(steps, (st, i) => {
++		let logit = 0;
++		for (const f of flatTokens(st)) {
++			logit += f < policy.length ? (policy[f] as number) : 0;
++		}
++		return logk ? logit - (logk[i] as number) : logit;
++	});
+ }
+--- a/engine/src/ai/az.ts
++++ b/engine/src/ai/az.ts
+@@ -12,7 +12,7 @@
+ // logits (one network output per layer entry, see encoding.ts).
+ 
+ import { type GameState, type Step, applyStep, legalSteps, toMove } from "../game.ts";
+-import { flatTokens, stepKey } from "../encoding.ts";
++import { stepKey, stepLogits } from "../encoding.ts";
+ import { determinize, encodeObservation } from "../observation.ts";
+ import { type RngState, nextU32 } from "../rng.ts";
+ import type { Agent, SearchInfo } from "./agents.ts";
+@@ -72,9 +72,13 @@
+ 	// score utility: a seat's value is its win share plus this times its expected
+ 	// (final VP - average VP) / 20, so the search also plays for points (0: shares only)
+ 	score: number;
++	// choose resource sources too (legalSteps(s, true)), for networks with the source layer
++	sources: boolean;
++	// prior share of the non-canonical source variants (sourceLogK; null: an even split)
++	srcEps: number | null;
+ }
+ 
+-export const AZ_DEFAULTS: AzOptions = { sims: 200, c: 1.25, noiseAlpha: 0, noiseFrac: 0.25, fpu: 0.1, score: 0 };
++export const AZ_DEFAULTS: AzOptions = { sims: 200, c: 1.25, noiseAlpha: 0, noiseFrac: 0.25, fpu: 0.1, score: 0, sources: false, srcEps: null };
+ 
+ // An edge stands for a step up to interchangeable cards: in another redraw the same edge
+ // may be played with a different card of the same class, so the step to apply always
+@@ -101,15 +105,14 @@
+ 	}
+ 
+ 	// The edges for the steps legal in this redraw, aligned with `steps` (created on first sight).
+-	legalEdges(steps: readonly Step[], seats: number): Edge[] {
+-		return steps.map((st) => {
++	legalEdges(steps: readonly Step[], seats: number, srcEps: number | null): Edge[] {
++		let logits: Float64Array | null = null;
++		return steps.map((st, i) => {
+ 			const key = stepKey(st);
+ 			let e = this.edges.get(key);
+ 			if (!e) {
+-				let logit = 0;
+-				for (const f of flatTokens(st)) {
+-					logit += this.policy[f] as number;
+-				}
++				logits ??= stepLogits(steps, this.policy, srcEps);
++				const logit = logits[i] as number;
+ 				e = { logit, n: 0, w: new Float64Array(seats), a: new Float64Array(seats), child: null };
+ 				this.edges.set(key, e);
+ 			}
+@@ -183,13 +186,13 @@
+ export function* azSearchSteps(s: GameState, opt: AzOptions, rng: RngState): Generator<GameState, SearchInfo, Evaluation> {
+ 	const me = toMove(s);
+ 	const seats = s.numPlayers;
+-	const rootSteps = legalSteps(s);
++	const rootSteps = legalSteps(s, opt.sources);
+ 	if (rootSteps.length === 1) {
+ 		return { steps: rootSteps, visits: [1], step: rootSteps[0] as Step };
+ 	}
+ 	const root = new TreeNode(yield s);
+ 	// the searcher's own legal steps do not depend on hidden information
+-	const rootEdges = root.legalEdges(rootSteps, seats);
++	const rootEdges = root.legalEdges(rootSteps, seats, opt.srcEps);
+ 	let rootPrior = priors(rootEdges);
+ 	if (opt.noiseAlpha > 0) {
+ 		const g = rootEdges.map(() => gamma(rng, opt.noiseAlpha / rootEdges.length));
+@@ -207,8 +210,8 @@
+ 		let margin: number[];
+ 		for (;;) {
+ 			const isRoot = node === root;
+-			const steps = isRoot ? rootSteps : legalSteps(d);
+-			const edges = isRoot ? rootEdges : node.legalEdges(steps, seats);
++			const steps = isRoot ? rootSteps : legalSteps(d, opt.sources);
++			const edges = isRoot ? rootEdges : node.legalEdges(steps, seats, opt.srcEps);
+ 			const i = select(node, edges, isRoot ? rootPrior : priors(edges), toMove(d), opt);
+ 			const e = edges[i] as Edge;
+ 			path.push(e);
+@@ -271,24 +274,20 @@
+ }
+ 
+ // The network's own choice without search: the legal step with the highest prior.
+-export function policyAgent(evaluate: Evaluator): Agent {
++export function policyAgent(evaluate: Evaluator, sources = false, srcEps: number | null = null): Agent {
+ 	return {
+ 		name: "az-policy",
+ 		choose(s) {
+-			const steps = legalSteps(s);
+-			const ev = evaluate(s);
++			const steps = legalSteps(s, sources);
++			const logits = stepLogits(steps, evaluate(s).policy, srcEps);
+ 			let best = steps[0] as Step;
+ 			let bestLogit = -Infinity;
+-			for (const st of steps) {
+-				let logit = 0;
+-				for (const f of flatTokens(st)) {
+-					logit += ev.policy[f] as number;
+-				}
+-				if (logit > bestLogit) {
+-					bestLogit = logit;
++			steps.forEach((st, i) => {
++				if ((logits[i] as number) > bestLogit) {
++					bestLogit = logits[i] as number;
+ 					best = st;
+ 				}
+-			}
++			});
+ 			return best;
+ 		},
+ 	};
+--- a/engine/src/ai/net.ts
++++ b/engine/src/ai/net.ts
+@@ -2,7 +2,8 @@
+ //
+ //   h = relu(W_in x + b_in)
+ //   per block: h = relu(h + W2 relu(W1 h + b1) + b2)
+-//   policy = W_p h + b_p   (POLICY_SIZE logits: all action layers concatenated)
++//   policy = W_p h + b_p   (POLICY_SIZE logits: all action layers concatenated; with the
++//                           source layer SOURCE_POLICY_SIZE)
+ //   value  = W_v h + b_v   (4 logits: win share per seat, rotated so 0 = player to move)
+ //   aux    = W_a h + b_a   (4 outputs: (final VP - average) / 20 per seat)
+ //
+@@ -10,7 +11,7 @@
+ // observation is mostly zeros). Activations are accumulated in double precision, which
+ // keeps this within 1e-5 of the PyTorch reference (ai/parity.py).
+ 
+-import { ACTION_VERSION, POLICY_SIZE } from "../encoding.ts";
++import { ACTION_VERSION, POLICY_SIZE, SOURCE_POLICY_SIZE } from "../encoding.ts";
+ import { OBS_EXT_SIZE, OBS_SIZE, obsLayoutHash } from "../observation.ts";
+ 
+ export const NET_FORMAT = "brass-resmlp-1";
+@@ -42,6 +43,8 @@
+ 	hidden: number;
+ 	// input layout: the extended observation (encodeObservation(s, me, true)) or the base one
+ 	ext: boolean;
++	// POLICY_SIZE, or SOURCE_POLICY_SIZE with the source layer
++	policySize: number;
+ 	input: Layer;
+ 	blocks: { fc1: Layer; fc2: Layer }[];
+ 	policy: Layer;
+@@ -100,7 +103,7 @@
+ 	if (!ext && (json.obsHash !== obsLayoutHash() || json.inputSize !== OBS_SIZE)) {
+ 		throw new Error(`weights were trained on observation layout ${json.obsHash}, this engine has ${obsLayoutHash()}`);
+ 	}
+-	if (json.actionVersion !== ACTION_VERSION || json.policySize !== POLICY_SIZE) {
++	if (json.actionVersion !== ACTION_VERSION || (json.policySize !== POLICY_SIZE && json.policySize !== SOURCE_POLICY_SIZE)) {
+ 		throw new Error(`weights use action encoding v${json.actionVersion}, this engine has v${ACTION_VERSION}`);
+ 	}
+ 	const layer = (name: string, inSize: number, outSize: number): Layer => {
+@@ -115,9 +118,10 @@
+ 	return {
+ 		hidden: H,
+ 		ext,
++		policySize: json.policySize,
+ 		input: layer("in", ext ? OBS_EXT_SIZE : OBS_SIZE, H),
+ 		blocks: Array.from({ length: json.blocks }, (_, i) => ({ fc1: layer(`b${i}.1`, H, H), fc2: layer(`b${i}.2`, H, H) })),
+-		policy: layer("policy", H, POLICY_SIZE),
++		policy: layer("policy", H, json.policySize),
+ 		value: layer("value", H, SEATS),
+ 		aux: layer("aux", H, SEATS),
+ 		h: new Float64Array(H),
+@@ -166,7 +170,7 @@
+ 			h[o] = v > 0 ? v : 0;
+ 		}
+ 	}
+-	const policy = new Float64Array(POLICY_SIZE);
++	const policy = new Float64Array(net.policySize);
+ 	const value = new Float64Array(SEATS);
+ 	const aux = new Float64Array(SEATS);
+ 	dense(net.policy, h, policy);
+@@ -193,6 +197,7 @@
+ 	return {
+ 		hidden,
+ 		ext: false,
++		policySize: POLICY_SIZE,
+ 		input: layer(OBS_SIZE, hidden),
+ 		blocks: Array.from({ length: blocks }, () => ({ fc1: layer(hidden, hidden), fc2: layer(hidden, hidden) })),
+ 		policy: layer(hidden, POLICY_SIZE),
+--- a/engine/tools/gpu.ts
++++ b/engine/tools/gpu.ts
+@@ -81,8 +81,9 @@
+ 	private buffered = 0;
+ 	private waiting: ((frame: Buffer) => void)[] = [];
+ 	private readonly sock: Socket;
+-	// per network: whether it reads the extended observation
++	// per network: whether it reads the extended observation, and its policy outputs
+ 	private ext: boolean[] = [];
++	private policySizes: number[] = [];
+ 
+ 	private constructor(sock: Socket) {
+ 		this.sock = sock;
+@@ -100,11 +101,12 @@
+ 			s.once("error", reject);
+ 		});
+ 		const client = new GpuClient(sock);
+-		const hello = JSON.parse((await client.request(Buffer.from(JSON.stringify({ nets })))).toString("utf8")) as { ok: boolean; inputSizes?: number[] };
++		const hello = JSON.parse((await client.request(Buffer.from(JSON.stringify({ nets })))).toString("utf8")) as { ok: boolean; inputSizes?: number[]; policySizes?: number[] };
+ 		if (!hello.ok) {
+ 			throw new Error("inference server refused the networks");
+ 		}
+ 		client.ext = nets.map((_, i) => hello.inputSizes?.[i] === OBS_EXT_SIZE);
++		client.policySizes = nets.map((_, i) => hello.policySizes?.[i] ?? POLICY_SIZE);
+ 		return client;
+ 	}
+ 
+@@ -138,6 +140,10 @@
+ 		return new Promise((resolve) => this.waiting.push(resolve));
+ 	}
+ 
++	policySize(net: number): number {
++		return this.policySizes[net] ?? POLICY_SIZE;
++	}
++
+ 	async evaluate(net: number, states: readonly GameState[]): Promise<Answer> {
+ 		const count = states.length;
+ 		const ext = this.ext[net] === true;
+@@ -150,13 +156,14 @@
+ 		const frame = await this.request(payload);
+ 		// copy out of the socket buffer: the policy views outlive the frame
+ 		const bytes = new Uint8Array(frame.subarray(4));
+-		if (frame.readUInt32LE(0) !== count || bytes.length !== count * (POLICY_SIZE + 2 * SEATS) * 4) {
++		const ps = this.policySize(net);
++		if (frame.readUInt32LE(0) !== count || bytes.length !== count * (ps + 2 * SEATS) * 4) {
+ 			throw new Error("bad answer from the inference server");
+ 		}
+ 		return {
+-			policy: new Float32Array(bytes.buffer, 0, count * POLICY_SIZE),
+-			value: new Float32Array(bytes.buffer, count * POLICY_SIZE * 4, count * SEATS),
+-			aux: new Float32Array(bytes.buffer, count * (POLICY_SIZE + SEATS) * 4, count * SEATS),
++			policy: new Float32Array(bytes.buffer, 0, count * ps),
++			value: new Float32Array(bytes.buffer, count * ps * 4, count * SEATS),
++			aux: new Float32Array(bytes.buffer, count * (ps + SEATS) * 4, count * SEATS),
+ 		};
+ 	}
+ }
+@@ -201,9 +208,10 @@
+ 			[...byNet].map(async ([net, idx]) => {
+ 				const states = idx.map((i) => (lane[i] as Slot).request.state);
+ 				const a = await client.evaluate(net, states);
++				const ps = client.policySize(net);
+ 				idx.forEach((i, k) => {
+ 					const s = states[k] as GameState;
+-					out[i] = toEvaluation(a.policy.subarray(k * POLICY_SIZE, (k + 1) * POLICY_SIZE), a.value.subarray(k * SEATS, (k + 1) * SEATS), toMove(s), s.numPlayers, a.aux.subarray(k * SEATS, (k + 1) * SEATS));
++					out[i] = toEvaluation(a.policy.subarray(k * ps, (k + 1) * ps), a.value.subarray(k * SEATS, (k + 1) * SEATS), toMove(s), s.numPlayers, a.aux.subarray(k * SEATS, (k + 1) * SEATS));
+ 				});
+ 			}),
+ 		);
+--- a/engine/tools/records.ts
++++ b/engine/tools/records.ts
+@@ -10,11 +10,13 @@
+ //                                (NaN when the search gives none)
+ //   game    i32 [n]              game seed (validation sets are split by game)
+ //   nLegal  u16 [n]              number of legal steps (0: a value-only sample, no policy target)
+-//   tokens  u8  [t * 4]          each legal step's flat policy indices, padded with POLICY_SIZE
++//   tokens  u8  [t * maxTokens]  each legal step's flat policy indices, padded with policySize
++//                                (4 and POLICY_SIZE; with source choices MAX_TOKENS_SOURCES
++//                                and SOURCE_POLICY_SIZE)
+ //   policy  f32 [t]              search visit share per legal step
+ // where t is the sum of nLegal.
+ 
+-import { ACTION_VERSION, MAX_TOKENS, POLICY_SIZE, flatTokens } from "../src/encoding.ts";
++import { ACTION_VERSION, MAX_TOKENS, MAX_TOKENS_SOURCES, POLICY_SIZE, SOURCE_POLICY_SIZE, flatTokens } from "../src/encoding.ts";
+ import type { GameState, Step } from "../src/game.ts";
+ import { OBS_EXT_SIZE, OBS_SIZE, encodeObservation, obsLayoutHash } from "../src/observation.ts";
+ 
+@@ -52,18 +54,28 @@
+ 	private done: Done[] = [];
+ 	// observations in the extended layout (the recording network's)
+ 	readonly ext: boolean;
++	// steps with source choices (tokens on the source layer)
++	readonly sources: boolean;
++	// prior of the non-canonical source variants (sourceLogK), stored for training
++	readonly srcEps: number | null;
++	private readonly maxTokens: number;
++	private readonly policySize: number;
+ 
+-	constructor(ext = false) {
++	constructor(ext = false, sources = false, srcEps: number | null = null) {
+ 		this.ext = ext;
++		this.sources = sources;
++		this.srcEps = srcEps;
++		this.maxTokens = sources ? MAX_TOKENS_SOURCES : MAX_TOKENS;
++		this.policySize = sources ? SOURCE_POLICY_SIZE : POLICY_SIZE;
+ 	}
+ 
+ 	// A decision by the player to move in `s`, with the search's visit counts per legal step.
+ 	add(s: GameState, me: number, steps: readonly Step[], visits: readonly number[], rootValue?: readonly number[]): void {
+ 		const total = visits.reduce((a, b) => a + b, 0);
+-		const tokens = new Uint8Array(steps.length * MAX_TOKENS).fill(POLICY_SIZE);
++		const tokens = new Uint8Array(steps.length * this.maxTokens).fill(this.policySize);
+ 		steps.forEach((st, i) => {
+ 			flatTokens(st).forEach((f, j) => {
+-				tokens[i * MAX_TOKENS + j] = f;
++				tokens[i * this.maxTokens + j] = f;
+ 			});
+ 		});
+ 		const policy = Float32Array.from(visits, (v) => v / total);
+@@ -100,7 +112,7 @@
+ 	// Appends the finished games of another writer (games played side by side each have
+ 	// their own writer).
+ 	absorb(other: RecordWriter): void {
+-		if (other.ext !== this.ext) {
++		if (other.ext !== this.ext || other.sources !== this.sources || other.srcEps !== this.srcEps) {
+ 			throw new Error("records of different observation layouts");
+ 		}
+ 		this.done.push(...other.done);
+@@ -121,7 +133,7 @@
+ 			["q", n * SEATS * 4],
+ 			["game", n * 4],
+ 			["nLegal", n * 2],
+-			["tokens", t * MAX_TOKENS],
++			["tokens", t * this.maxTokens],
+ 			["policy", t * 4],
+ 		];
+ 		const offsets: Record<string, number> = {};
+@@ -137,8 +149,9 @@
+ 			// the extended layout starts with the base one: older records are padded with zeros
+ 			obsBase: obsLayoutHash(),
+ 			actionVersion: ACTION_VERSION,
+-			policySize: POLICY_SIZE,
+-			maxTokens: MAX_TOKENS,
++			policySize: this.policySize,
++			maxTokens: this.maxTokens,
++			...(this.sources ? { sourceEps: this.srcEps } : {}),
+ 			seats: SEATS,
+ 			n,
+ 			t,
+@@ -154,7 +167,7 @@
+ 		const q = new Float32Array(body.buffer, body.byteOffset + (offsets.q as number), n * SEATS);
+ 		const game = new Int32Array(body.buffer, body.byteOffset + (offsets.game as number), n);
+ 		const nLegal = new Uint16Array(body.buffer, body.byteOffset + (offsets.nLegal as number), n);
+-		const tokens = new Uint8Array(body.buffer, body.byteOffset + (offsets.tokens as number), t * MAX_TOKENS);
++		const tokens = new Uint8Array(body.buffer, body.byteOffset + (offsets.tokens as number), t * this.maxTokens);
+ 		const policy = new Float32Array(body.buffer, body.byteOffset + (offsets.policy as number), t);
+ 		let j = 0;
+ 		this.done.forEach((d, i) => {
+@@ -164,7 +177,7 @@
+ 			q.set(d.q, i * SEATS);
+ 			game[i] = d.game;
+ 			nLegal[i] = d.policy.length;
+-			tokens.set(d.tokens, j * MAX_TOKENS);
++			tokens.set(d.tokens, j * this.maxTokens);
+ 			policy.set(d.policy, j);
+ 			j += d.policy.length;
+ 		});
+--- a/engine/tools/selfplay.ts
++++ b/engine/tools/selfplay.ts
+@@ -81,8 +81,10 @@
+ 
+ interface Seats {
+ 	nets: string[];
+-	// records in the extended observation layout (the recorded network's)
++	// records in the extended observation layout (the recorded network's), with source choices
+ 	ext: boolean;
++	sources: boolean;
++	srcEps: number | null;
+ 	full: Player;
+ 	fast: Player | null;
+ 	league: Player[];
+@@ -95,7 +97,7 @@
+ 		throw new Error(`${job.agent} does not report its search`);
+ 	}
+ 	const az = azSpec(job.agent);
+-	return { nets: ps.nets, ext: az ? netExt(az.w) : false, full, fast: job.fastAgent ? ps.player(job.fastAgent) : null, league: job.league.map((spec) => ps.player(spec)) };
++	return { nets: ps.nets, ext: az ? netExt(az.w) : false, sources: az?.opt.sources ?? false, srcEps: az?.opt.srcEps ?? null, full, fast: job.fastAgent ? ps.player(job.fastAgent) : null, league: job.league.map((spec) => ps.player(spec)) };
+ }
+ 
+ // Game g of the job; its decisions go to `writer`.
+@@ -157,7 +159,7 @@
+ // One game after the other, the networks evaluated on this thread.
+ function playChunk(job: Job): { buffer: Buffer; stats: GameStat[] } {
+ 	const ps = seats(job);
+-	const writer = new RecordWriter(ps.ext);
++	const writer = new RecordWriter(ps.ext, ps.sources, ps.srcEps);
+ 	const stats: GameStat[] = [];
+ 	for (let g = 0; g < job.chunkSize; g++) {
+ 		stats.push(runLocally(ps.nets, playGame(job, ps, g, writer)));
+@@ -186,12 +188,12 @@
+ 			}
+ 			return (function* () {
+ 				const sp = ps[t.j] as Seats;
+-				const writer = new RecordWriter(sp.ext);
++				const writer = new RecordWriter(sp.ext, sp.sources, sp.srcEps);
+ 				const stat = yield* playGame(jobs[t.j] as Job, ps[t.j] as Seats, t.g, writer);
+ 				const res = results[t.j] as (typeof results)[number];
+ 				res.games[t.g] = { writer, stat };
+ 				if (--res.left === 0) {
+-					const all = new RecordWriter(sp.ext);
++					const all = new RecordWriter(sp.ext, sp.sources, sp.srcEps);
+ 					res.games.forEach((x) => all.absorb(x.writer));
+ 					report((jobs[t.j] as Job).chunk, all.toBuffer(), res.games.map((x) => x.stat));
+ 				}
+--- a/engine/tools/agents.ts
++++ b/engine/tools/agents.ts
+@@ -1,7 +1,10 @@
+ // Agents for the Node tools: everything in src/ai/registry.ts plus the network agents,
+ // whose weights are read from disk (once per thread).
+-//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0]
+-//   az-policy:w=<weights.json>   (the network's prior alone, no search)
++//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0,src=0]
++//   az-policy:w=<weights.json>[,src=0]   (the network's prior alone, no search)
++// src=1: the agent also chooses resource sources (legalSteps(s, true)); for networks
++// trained with the source layer. srcEps=0.1: prior share of the non-canonical sources
++// (default: all variants alike, see sourceLogK).
+ 
+ import { readFileSync } from "node:fs";
+ import type { Agent } from "../src/ai/agents.ts";
+@@ -71,17 +74,19 @@
+ 			noiseFrac: opts.noiseFrac ?? AZ_DEFAULTS.noiseFrac,
+ 			fpu: opts.fpu ?? AZ_DEFAULTS.fpu,
+ 			score: opts.score ?? AZ_DEFAULTS.score,
++			sources: (opts.src ?? 0) > 0,
++			srcEps: opts.srcEps ?? null,
+ 		},
+ 	};
+ }
+ 
+ export function makeAgent(spec: string): Agent {
+-	const { name, strs } = parseSpec(spec);
++	const { name, opts, strs } = parseSpec(spec);
+ 	if (name === "az-policy") {
+ 		if (!strs.w) {
+ 			throw new Error(`${spec}: missing w=<weights.json>`);
+ 		}
+-		return policyAgent(netEvaluator(netFor(strs.w)));
++		return policyAgent(netEvaluator(netFor(strs.w)), (opts.src ?? 0) > 0, opts.srcEps ?? null);
+ 	}
+ 	const az = azSpec(spec);
+ 	return az ? azAgent(netEvaluator(netFor(az.w)), az.opt) : makeBaseAgent(spec);
+--- a/ai/infer_server.py
++++ b/ai/infer_server.py
+@@ -70,7 +70,8 @@
+             hello = json.loads(recv_frame(conn))
+             models = [self.model(p) for p in hello["nets"]]
+             send_frame(conn, json.dumps({"ok": True, "device": self.device, "half": self.half,
+-                                         "inputSizes": [size for _, size in models]}).encode())
++                                         "inputSizes": [size for _, size in models],
++                                         "policySizes": [m.policy_size for m, _ in models]}).encode())
+             while True:
+                 frame = recv_frame(conn)
+                 net, count = struct.unpack_from("<II", frame)
+--- a/ai/records.py
++++ b/ai/records.py
+@@ -21,6 +21,7 @@
+     start: np.ndarray  # i64 [n], first legal step of each sample in tokens/policy
+     tokens: np.ndarray  # u8 [t, maxTokens]
+     policy: np.ndarray  # f32 [t]
++    logk: np.ndarray  # f32 [t], source-variant prior correction subtracted from the logit (0: none)
+ 
+     def __len__(self):
+         return len(self.obs)
+@@ -60,7 +61,9 @@
+         # a chunk is complete once its .json stats file exists (written last)
+         for f in sorted(f for f in Path(d).glob("chunk-*.bin") if f.with_suffix(".json").exists()):
+             h, p = read_file(f)
+-            key = {k: h[k] for k in ("actionVersion", "policySize", "maxTokens", "seats")}
++            p["pad"] = h["policySize"]
++            p["logk"] = source_logk(p["tokens"], p["n_legal"], h["policySize"], h.get("sourceEps"))
++            key = {k: h[k] for k in ("actionVersion", "seats")}
+             if header is None:
+                 header = key
+             if key != header:
+@@ -82,11 +85,56 @@
+             p["obs"] = np.concatenate([p["obs"], np.zeros((len(p["obs"]), size - p["obs"].shape[1]), p["obs"].dtype)], 1)
+     header = {**header, "obsHash": obs_hash, "obsSize": size}
+     parts = [p for _, p in parts]
++    # records with source choices (larger policy, longer token lists) mixed with older ones:
++    # widen the older token lists and move their padding to the larger policy's
++    pad = max(p["pad"] for p in parts)
++    width = max(p["tokens"].shape[1] for p in parts)
++    for p in parts:
++        tok = p["tokens"]
++        if p["pad"] != pad or tok.shape[1] != width:
++            tok = np.where(tok == p["pad"], pad, tok).astype(np.uint8)
++            p["tokens"] = np.concatenate([tok, np.full((len(tok), width - tok.shape[1]), pad, np.uint8)], 1)
++        del p["pad"]
++    logk = np.concatenate([p.pop("logk") for p in parts])
++    header = {**header, "policySize": int(pad), "maxTokens": int(width)}
+     if expect_hash and header["obsHash"] != expect_hash:
+         raise ValueError(f"records use observation layout {header['obsHash']}, expected {expect_hash}")
+     cat = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+     start = np.concatenate([[0], np.cumsum(cat["n_legal"])[:-1]]).astype(np.int64)
+-    return Records(header=header, start=start, **cat)
++    return Records(header=header, start=start, logk=logk, **cat)
++
++
++BASE_POLICY_SIZE = 228  # engine/src/encoding.ts POLICY_SIZE: tokens above it are source tokens
++
++
++def source_logk(tokens, n_legal, pad, eps=None):
++    """Per legal step, the prior correction of engine/src/encoding.ts sourceLogK: the k steps
++    of a sample that differ only by source tokens get log k each, or with eps -log(1 - eps)
++    for the first (canonical) one and -log(eps / (k - 1)) for the others; 0 for steps
++    without source tokens."""
++    logk = np.zeros(len(tokens), np.float32)
++    if pad <= BASE_POLICY_SIZE:
++        return logk
++    src = (tokens >= BASE_POLICY_SIZE) & (tokens < pad)
++    has = src.any(1)
++    if not has.any():
++        return logk
++    # source tokens follow the base tokens (at most 4)
++    base = np.where(src, pad, tokens)[:, :4].astype(np.int64)
++    sample = np.repeat(np.arange(len(n_legal)), n_legal)
++    key = sample.copy()
++    for j in range(base.shape[1]):
++        key = key * 256 + base[:, j]
++    rows = np.nonzero(has)[0]
++    _, first, inv, counts = np.unique(key[rows], return_index=True, return_inverse=True, return_counts=True)
++    if eps is None:
++        logk[rows] = np.log(counts[inv])
++    else:
++        is_first = np.zeros(len(rows), bool)
++        is_first[first] = True
++        k = counts[inv]
++        logk[rows] = np.where(is_first, -np.log(1 - eps), -np.log(eps / np.maximum(1, k - 1)))
++    return logk
+ 
+ 
+ if __name__ == "__main__":
+--- a/ai/train.py
++++ b/ai/train.py
+@@ -45,6 +45,7 @@
+         "start": t(r.start),
+         "tokens": t(r.tokens),
+         "policy": t(r.policy),
++        "logk": t(r.logk),
+     }
+ 
+ 
+@@ -82,7 +83,7 @@
+     pos = torch.where(mask, d["start"][idx, None] + ar[None, :], torch.zeros_like(mask, dtype=torch.long))
+     tok = d["tokens"][pos].long()  # [B, lmax, maxTokens]
+     padded = torch.cat([plog, torch.zeros_like(plog[:, :1])], 1)
+-    step_logit = padded.gather(1, tok.flatten(1)).view(tok.shape).sum(-1)
++    step_logit = padded.gather(1, tok.flatten(1)).view(tok.shape).sum(-1) - d["logk"][pos]
+     step_logit = step_logit.masked_fill(~mask, -1e9)
+     logp = F.log_softmax(step_logit, 1)
+     target = torch.where(mask, d["policy"][pos], torch.zeros((), device=x.device))
+--- a/ai/evalnet.py
++++ b/ai/evalnet.py
+@@ -35,16 +35,16 @@
+             v = torch.from_numpy(r.value[i : i + 4096]).to(device)
+             vce[i : i + 4096] = (-(v * F.log_softmax(vlog, 1)).sum(1)).cpu().numpy()
+             win[i : i + 4096] = v.gather(1, vlog.argmax(1, keepdim=True)).squeeze(1).cpu().numpy()
+-            # the padding token reads 0
++            # a network without the source layer reads 0 for source tokens and for the padding
+             plog = plog.cpu().numpy()
+-            plog = np.concatenate([plog, np.zeros((len(x), 1))], 1)
++            plog = np.concatenate([plog, np.zeros((len(x), r.header["policySize"] + 1 - plog.shape[1]))], 1)
+             for j in range(len(x)):
+                 k = i + j
+                 L = r.n_legal[k]
+                 if L == 0:
+                     continue
+                 s = r.start[k]
+-                logit = plog[j][r.tokens[s : s + L].astype(np.int64)].sum(1)
++                logit = plog[j][r.tokens[s : s + L].astype(np.int64)].sum(1) - r.logk[s : s + L]
+                 logp = logit - logit.max()
+                 logp -= np.log(np.exp(logp).sum())
+                 t = r.policy[s : s + L]
+--- a/ai/extend_net.py
++++ b/ai/extend_net.py
+@@ -1,7 +1,8 @@
+ """Gives a network the extended observation layout (--obs-ext, engine/src/observation.ts
+-encodeExt) without changing what it computes: the new inputs get zero weights, so they
+-start to matter only as training moves them.
+-Usage: python extend_net.py IN.json OUT.json [--obs-ext]
++encodeExt) and/or the source layer of the policy (--sources, engine/src/encoding.ts)
++without changing what it computes: new inputs and new policy outputs get zero weights,
++so they start to matter only as training moves them.
++Usage: python extend_net.py IN.json OUT.json [--obs-ext] [--sources]
+ """
+ 
+ import argparse
+@@ -18,20 +19,24 @@
+ 
+ def layouts():
+     out = subprocess.run(
+-        ["node", "-e", "import('./src/observation.ts').then((o) => console.log(JSON.stringify("
+-         "{base: o.obsLayoutHash(), ext: o.obsLayoutHash(true), obsExt: o.OBS_EXT_SIZE})))"],
++        ["node", "-e", "Promise.all([import('./src/observation.ts'), import('./src/encoding.ts')]).then(([o, e]) => console.log(JSON.stringify("
++         "{base: o.obsLayoutHash(), ext: o.obsLayoutHash(true), obsExt: o.OBS_EXT_SIZE, policy: e.POLICY_SIZE, policySources: e.SOURCE_POLICY_SIZE})))"],
+         cwd=ENGINE, check=True, capture_output=True, text=True,
+     ).stdout
+     return json.loads(out)
+ 
+ 
+-def extend(old, obs_size):
+-    new = netlib.Net(obs_size, old.policy_size, old.hidden, old.n_blocks)
+-    new.load_state_dict({k: v for k, v in old.state_dict().items() if not k.startswith("inp.")}, strict=False)
++def extend(old, obs_size, policy_size):
++    new = netlib.Net(obs_size, policy_size, old.hidden, old.n_blocks)
++    new.load_state_dict({k: v for k, v in old.state_dict().items() if not k.startswith(("inp.", "policy."))}, strict=False)
+     with torch.no_grad():
+         new.inp.weight.zero_()
+         new.inp.weight[:, : old.obs_size] = old.inp.weight
+         new.inp.bias.copy_(old.inp.bias)
++        new.policy.weight.zero_()
++        new.policy.bias.zero_()
++        new.policy.weight[: old.policy_size] = old.policy.weight
++        new.policy.bias[: old.policy_size] = old.policy.bias
+     return new
+ 
+ 
+@@ -40,6 +45,7 @@
+     ap.add_argument("inp")
+     ap.add_argument("out")
+     ap.add_argument("--obs-ext", action="store_true")
++    ap.add_argument("--sources", action="store_true")
+     args = ap.parse_args()
+     lay = layouts()
+     old, payload = netlib.load(args.inp)
+@@ -48,10 +54,12 @@
+         if obs_hash != lay["base"]:
+             raise SystemExit(f"{args.inp} has layout {obs_hash}, not the base layout {lay['base']}")
+         obs_hash, obs_size = lay["ext"], lay["obsExt"]
+-    new = extend(old, obs_size)
++    policy_size = lay["policySources"] if args.sources else old.policy_size
++    new = extend(old, obs_size, policy_size)
+     x = torch.rand(64, obs_size)
+     with torch.no_grad():
+         a, b = old(x[:, : old.obs_size]), new(x)
+-        diff = max(float((u - v).abs().max()) for u, v in zip(a, b))
+-    print(f"inputs {old.obs_size} -> {obs_size}, max output change {diff:.2e}")
++        diff = max(float((a[0] - b[0][:, : old.policy_size]).abs().max()), float(b[0][:, old.policy_size :].abs().sum()),
++                   *(float((u - v).abs().max()) for u, v in zip(a[1:], b[1:])))
++    print(f"inputs {old.obs_size} -> {obs_size}, policy {old.policy_size} -> {policy_size}, max output change {diff:.2e}")
+     netlib.save(new, args.out, obs_hash, payload["actionVersion"], {**payload.get("meta", {}), "extendedFrom": args.inp})
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -95,6 +95,10 @@
+     ap.add_argument("--league-baseline", default="mcts:sims=100")
+     ap.add_argument("--obs-ext", action="store_true",
+                     help="with --init-weights: give it the extended observation layout first (extend_net.py, same outputs)")
++    ap.add_argument("--sources", action="store_true",
++                    help="the run's networks choose resource sources (src=1); with --init-weights: add the source layer first")
++    ap.add_argument("--sources-eps", type=float,
++                    help="with --sources: prior share of the non-canonical sources (srcEps; default an even split)")
+     ap.add_argument("--epochs", type=float, default=2)
+     ap.add_argument("--max-regress", type=float, help="train.py: keep the final weights unless validation is worse by more")
+     ap.add_argument("--hidden", type=int, default=256)
+@@ -127,7 +131,9 @@
+     w = lambda it: run / "weights" / f"it{it:03d}.json"
+     data = lambda it: run / "data" / f"it{it:03d}"
+     az = lambda weights, sims, extra="": (f"az:w={weights},sims={sims}{extra}" + (f",c={args.c}" if args.c is not None else "")
+-                                          + (f",score={args.score}" if args.score is not None else ""))
++                                          + (f",score={args.score}" if args.score is not None else "")
++                                          + (",src=1" if args.sources else "")
++                                          + (f",srcEps={args.sources_eps}" if args.sources and args.sources_eps is not None else ""))
+ 
+     def arena(cand, opp, games, seed, tag):
+         out = r.sh(
+@@ -173,12 +179,14 @@
+         # 2. train
+         if not w(it).exists():
+             if it == 0 and args.init_weights:
+-                if args.obs_ext:
+-                    r.sh([py, AI / "extend_net.py", args.init_weights, w(it), "--obs-ext"], AI)
++                if args.obs_ext or args.sources:
++                    r.sh([py, AI / "extend_net.py", args.init_weights, w(it), *(["--obs-ext"] if args.obs_ext else []),
++                          *(["--sources"] if args.sources else [])], AI)
+                 else:
+                     shutil.copy(args.init_weights, w(it))
+                 shutil.copy(w(it), run / "weights" / "latest.json")
+-                r.note(f"it0 = {args.init_weights}" + (" (extended observation)" if args.obs_ext else ""))
++                r.note(f"it0 = {args.init_weights}" + (" (extended observation)" if args.obs_ext else "")
++                       + (" (source layer)" if args.sources else ""))
+                 cmd = None
+             elif it == 0:
+                 cmd = [py, AI / "train.py", "--data", args.warmup, "--epochs", args.warmup_epochs]
+--- /dev/null
++++ b/engine/src/sources.spec.ts
+@@ -0,0 +1,98 @@
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { makeAgent } from "./ai/registry.ts";
++import { decisionTree, sourceLogK, stepLogits } from "./encoding.ts";
++import { type GameState, type Step, applyStep, cloneState, legalSteps, newGame, toMove } from "./game.ts";
++import { seedRng } from "./rng.ts";
++
++// positions of a few heuristic games
++function positions(games: number): GameState[] {
++	const out: GameState[] = [];
++	for (let g = 0; g < games; g++) {
++		const s = newGame(4, 300 + g);
++		const ag = makeAgent("heuristic");
++		const rng = seedRng(g);
++		while (!s.over) {
++			out.push(cloneState(s));
++			applyStep(s, ag.choose(s, rng));
++		}
++	}
++	return out;
++}
++
++const strip = (st: Step) => JSON.stringify(st, (k, v) => (k === "src" || k === "coal" || k === "iron" || k === "beer" ? undefined : v));
++
++test("source choices: every variant is legal, a step without a real choice stays canonical, tokens stay unique", () => {
++	let withChoice = 0;
++	for (const s of positions(4)) {
++		const base = legalSteps(s);
++		const all = legalSteps(s, true);
++		decisionTree(all);
++		const groups = new Map<string, Step[]>();
++		for (const st of all) {
++			const list = groups.get(strip(st)) ?? [];
++			list.push(st);
++			groups.set(strip(st), list);
++			applyStep(cloneState(s), st);
++		}
++		// the same steps up to sources, each either alone and canonical or with 2+ variants
++		assert.deepEqual([...groups.keys()].sort(), base.map(strip).sort());
++		for (const list of groups.values()) {
++			if (list.length === 1) {
++				assert.ok(!("src" in (list[0] as Step) && (list[0] as { src?: number[] }).src));
++			} else {
++				withChoice++;
++				const codes = list.map((st) => JSON.stringify((st as { src: number[] }).src));
++				assert.equal(new Set(codes).size, codes.length);
++			}
++		}
++	}
++	assert.ok(withChoice > 50, `only ${withChoice} steps with a choice`);
++});
++
++test("source choices: zero source logits give each step its canonical prior mass", () => {
++	for (const s of positions(1)) {
++		const base = legalSteps(s);
++		const all = legalSteps(s, true);
++		if (all.length === base.length) {
++			assert.equal(sourceLogK(all), null);
++			continue;
++		}
++		const policy = Float64Array.from({ length: 300 }, (_, i) => Math.sin(i * 1.7 + toMove(s)));
++		const soft = (x: Float64Array) => {
++			const m = Math.max(...x);
++			const e = Array.from(x, (v) => Math.exp(v - m));
++			const z = e.reduce((a, b) => a + b, 0);
++			return e.map((v) => v / z);
++		};
++		// a policy with zero source logits: indices 228+ read as 0
++		const p0 = soft(stepLogits(base, policy.subarray(0, 228)));
++		const p1 = soft(stepLogits(all, policy.subarray(0, 228)));
++		const mass = new Map<string, number>();
++		all.forEach((st, i) => mass.set(strip(st), (mass.get(strip(st)) ?? 0) + (p1[i] as number)));
++		base.forEach((st, i) => assert.ok(Math.abs((mass.get(strip(st)) as number) - (p0[i] as number)) < 1e-12));
++	}
++});
++
++test("source choices with eps: the canonical variant keeps 1 - eps of its step's prior", () => {
++	for (const s of positions(1)) {
++		const all = legalSteps(s, true);
++		const logk = sourceLogK(all, 0.1);
++		if (!logk) {
++			continue;
++		}
++		const groups = new Map<string, number[]>();
++		all.forEach((st, i) => {
++			if ("src" in st && st.src) {
++				const list = groups.get(strip(st)) ?? [];
++				list.push(i);
++				groups.set(strip(st), list);
++			}
++		});
++		for (const list of groups.values()) {
++			const w = list.map((i) => Math.exp(-(logk[i] as number)));
++			assert.ok(Math.abs(w.reduce((a, b) => a + b, 0) - 1) < 1e-12);
++			assert.ok(Math.abs((w[0] as number) - 0.9) < 1e-12);
++		}
++	}
++});
+--- /dev/null
++++ b/engine/tools/_src-check.ts
+@@ -0,0 +1,51 @@
++// Checks legalSteps(s, true): every variant applies, variants of one step differ in what
++// they do to the board, and counts how often there is a choice.
++import { type GameState, applyStep, cloneState, legalSteps, newGame, toMove } from "../src/game.ts";
++import { makeAgent } from "../src/ai/registry.ts";
++import { seedRng } from "../src/rng.ts";
++
++const games = Number(process.argv[2] ?? 20);
++let states = 0, withChoice = 0, base = 0, expanded = 0, bad = 0, same = 0, msBase = 0, msSrc = 0;
++const sig = (s: GameState) => JSON.stringify([s.slots.map((t) => t && [t.owner, t.cubes, t.flipped]), s.players.map((p) => [p.money, p.vp, p.incomeSpace])]);
++for (let g = 0; g < games; g++) {
++	const s = newGame(4, 5000 + g);
++	const agents = [0, 1, 2, 3].map(() => makeAgent("heuristic"));
++	const rng = seedRng(g);
++	while (!s.over) {
++		let t = performance.now();
++		const l0 = legalSteps(s);
++		msBase += performance.now() - t;
++		t = performance.now();
++		const l1 = legalSteps(s, true);
++		msSrc += performance.now() - t;
++		states++;
++		base += l0.length;
++		expanded += l1.length;
++		if (l1.length > l0.length) {
++			withChoice++;
++			const groups = new Map<string, string[]>();
++			for (const st of l1) {
++				const c = cloneState(s);
++				try {
++					applyStep(c, st);
++				} catch (e) {
++					bad++;
++					if (bad < 5) console.log("illegal variant", JSON.stringify(st), (e as Error).message);
++					continue;
++				}
++				if ("src" in st && st.src) {
++					const { src, coal, iron, beer, ...rest } = st as Record<string, unknown>;
++					const k = JSON.stringify(rest);
++					const list = groups.get(k) ?? [];
++					list.push(sig(c));
++					groups.set(k, list);
++				}
++			}
++			for (const list of groups.values()) {
++				if (new Set(list).size !== list.length) same++;
++			}
++		}
++		applyStep(s, (agents[toMove(s)] as ReturnType<typeof makeAgent>).choose(s, rng));
++	}
++}
++console.log(JSON.stringify({ states, withChoice: +(withChoice / states).toFixed(3), avgLegal: +(base / states).toFixed(1), avgLegalSrc: +(expanded / states).toFixed(1), illegalVariants: bad, groupsWithIdenticalOutcomes: same, usBase: +((msBase / states) * 1000).toFixed(1), usSrc: +((msSrc / states) * 1000).toFixed(1) }));

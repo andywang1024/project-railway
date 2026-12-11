@@ -1,0 +1,22 @@
+{
+	"name": "brass-engine",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MIT",
+	"description": "Unofficial headless rules engine for the board game Brass: Birmingham",
+	"type": "module",
+	"scripts": {
+		"tsc": "tsc --noEmit",
+		"build": "tsc -p tsconfig.build.json",
+		"test": "node --test \"src/**/*.spec.ts\" \"src/ai/*.spec.ts\"",
+		"fuzz": "node tools/fuzz.ts",
+		"bench": "node tools/bench.ts"
+	},
+	"devDependencies": {
+		"@types/node": "24.10.1",
+		"typescript": "5.9.3"
+	},
+	"engines": {
+		"node": ">=24"
+	}
+}

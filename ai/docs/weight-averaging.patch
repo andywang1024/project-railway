@@ -1,0 +1,46 @@
+diff --git a/ai/avg_weights.py b/ai/avg_weights.py
+new file mode 100644
+index 0000000..f5d4ab3
+--- /dev/null
++++ b/ai/avg_weights.py
+@@ -0,0 +1,40 @@
++"""Average several weight files of the same network (e.g. the last 10 checkpoints of a run).
++
++    python avg_weights.py --out avg.json w1.json w2.json ...
++
++All files must share architecture, observation layout (obsHash) and action version. The residual MLP
++has no normalisation statistics, so the plain parameter mean is the whole average.
++"""
++
++import argparse
++
++import torch
++
++import net as netlib
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("weights", nargs="+")
++    ap.add_argument("--out", required=True)
++    args = ap.parse_args()
++
++    models = [netlib.load(p) for p in args.weights]
++    first = models[0][1]
++    keys = ("obsHash", "actionVersion", "inputSize", "policySize", "hidden", "blocks")
++    for path, (_, payload) in zip(args.weights, models):
++        for k in keys:
++            if payload[k] != first[k]:
++                raise SystemExit(f"{path}: {k} {payload[k]} differs from {first[k]} in {args.weights[0]}")
++
++    avg = models[0][0]
++    states = [m.state_dict() for m, _ in models]
++    with torch.no_grad():
++        avg.load_state_dict({k: torch.stack([s[k] for s in states]).mean(0) for k in states[0]})
++    meta = {"averageOf": [str(p) for p in args.weights]}
++    netlib.save(avg, args.out, first["obsHash"], first["actionVersion"], meta, dtype=first["dtype"])
++    print(f"averaged {len(args.weights)} networks -> {args.out}")
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,10 @@
+node_modules/
+__pycache__/
+.venv/
+*.log
+.DS_Store
+# training output and network weights (publish weights as release files instead)
+ai/runs/
+engine/out/
+engine/dist/
+engine-rs/target/

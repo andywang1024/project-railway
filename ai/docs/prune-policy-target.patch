@@ -1,0 +1,171 @@
+--- a/ai/loop.py
++++ b/ai/loop.py
+@@ -85,6 +85,8 @@
+     ap.add_argument("--temp-moves", type=int, default=20)
+     ap.add_argument("--fast-record", type=float, default=0, help="selfplay: share of fast decisions recorded as value-only samples")
+     ap.add_argument("--value-only", action="store_true", help="train.py: train value/aux on the value-only samples too")
++    ap.add_argument("--prune", action="store_true",
++                    help="selfplay: record the full search's visits after policy target pruning (az prune=1)")
+     ap.add_argument("--window", type=int, default=6)
+     ap.add_argument("--prior-data", nargs="*", default=[],
+                     help="older self-play data sets (same rules) that fill the window until there is enough own data")
+@@ -159,7 +161,7 @@
+     for it in range(args.iters):
+         # 1. data
+         if it > 0 and not (data(it) / "meta.json").exists():
+-            full = az(w(it - 1), args.full_sims, f",noise={args.noise}")
++            full = az(w(it - 1), args.full_sims, f",noise={args.noise}" + (",prune=1" if args.prune else ""))
+             fast = az(w(it - 1), args.fast_sims)
+             # league: iteration 0, recent past champions and the baseline, so the network keeps
+             # beating other styles and not only itself
+--- a/engine/src/ai/az.ts
++++ b/engine/src/ai/az.ts
+@@ -72,10 +72,34 @@
+ 	// score utility: a seat's value is its win share plus this times its expected
+ 	// (final VP - average VP) / 20, so the search also plays for points (0: shares only)
+ 	score: number;
++	// policy target pruning (KataGo): report as policyVisits the root visits without those a
++	// step got only through the root noise; the search and its move are unchanged
++	prune?: boolean;
+ }
+ 
+ export const AZ_DEFAULTS: AzOptions = { sims: 200, c: 1.25, noiseAlpha: 0, noiseFrac: 0.25, fpu: 0.1, score: 0 };
+ 
++// A root step other than the most visited one keeps the visits PUCT with the noiseless
++// prior would have given it while the most visited step held its final count: while it has
++// n visits it is chosen if q + c p sqrt(N) / (1 + n) >= the best step's score, so it gets
++// floor(c p sqrt(N) / (best score - q)) of them. Steps left with one visit are dropped.
++function prunedVisits(edges: Edge[], best: number, mover: number, opt: AzOptions): number[] {
++	const p = priors(edges);
++	const total = edges.reduce((a, e) => a + e.n, 0);
++	const sqrtTotal = Math.sqrt(total);
++	const q = (e: Edge) => ((e.w[mover] as number) + opt.score * (e.a[mover] as number)) / e.n;
++	const b = edges[best] as Edge;
++	const bestScore = q(b) + (opt.c * (p[best] as number) * sqrtTotal) / (1 + b.n);
++	return edges.map((e, i) => {
++		if (i === best || e.n === 0) {
++			return e.n;
++		}
++		const gap = bestScore - q(e);
++		const keep = gap > 0 ? Math.min(e.n, Math.floor((opt.c * (p[i] as number) * sqrtTotal) / gap)) : e.n;
++		return keep <= 1 ? 0 : keep;
++	});
++}
++
+ // An edge stands for a step up to interchangeable cards: in another redraw the same edge
+ // may be played with a different card of the same class, so the step to apply always
+ // comes from the current redraw's legal steps.
+@@ -254,6 +278,9 @@
+ 		}
+ 	}
+ 	const visits = rootEdges.map((e) => e.n);
++	if (opt.prune) {
++		return { steps: rootSteps, visits, step: rootSteps[best] as Step, rootValue, policyVisits: prunedVisits(rootEdges, best, me, opt) };
++	}
+ 	return { steps: rootSteps, visits, step: rootSteps[best] as Step, rootValue };
+ }
+ 
+--- a/engine/src/ai/agents.ts
++++ b/engine/src/ai/agents.ts
+@@ -21,6 +21,9 @@
+ 	step: Step;
+ 	// expected win share per absolute seat at the root, when the search estimates it
+ 	rootValue?: number[];
++	// the visits to record as the policy target, when they differ from `visits` (policy
++	// target pruning); moves are still chosen from `visits`
++	policyVisits?: number[];
+ }
+ 
+ function after(s: GameState, st: Step): GameState {
+--- a/engine/tools/agents.ts
++++ b/engine/tools/agents.ts
+@@ -1,6 +1,6 @@
+ // Agents for the Node tools: everything in src/ai/registry.ts plus the network agents,
+ // whose weights are read from disk (once per thread).
+-//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0]
++//   az:w=<weights.json>[,sims=200,c=1.25,noise=10,noiseFrac=0.25,fpu=0.1,score=0,prune=0]
+ //   az-policy:w=<weights.json>   (the network's prior alone, no search)
+ 
+ import { readFileSync } from "node:fs";
+@@ -71,6 +71,7 @@
+ 			noiseFrac: opts.noiseFrac ?? AZ_DEFAULTS.noiseFrac,
+ 			fpu: opts.fpu ?? AZ_DEFAULTS.fpu,
+ 			score: opts.score ?? AZ_DEFAULTS.score,
++			prune: (opts.prune ?? 0) > 0,
+ 		},
+ 	};
+ }
+--- a/engine/tools/selfplay.ts
++++ b/engine/tools/selfplay.ts
+@@ -136,7 +136,7 @@
+ 		let step: Step;
+ 		if (info) {
+ 			if (record) {
+-				writer.add(s, me, info.steps, info.visits, info.rootValue);
++				writer.add(s, me, info.steps, info.policyVisits ?? info.visits, info.rootValue);
+ 			} else if (job.fastRecord > 0 && uniform(vrng) < job.fastRecord) {
+ 				writer.addValueOnly(s, me, info.rootValue);
+ 				valueSamples++;
+--- a/engine/src/ai/agents.spec.ts
++++ b/engine/src/ai/agents.spec.ts
+@@ -77,6 +77,24 @@
+ 	}
+ });
+ 
++test("az search: policy target pruning leaves the search alone and only takes visits off", () => {
++	let pruned = 0;
++	for (const s of sample.slice(0, 30)) {
++		const opt = { ...AZ_DEFAULTS, sims: 60, noiseAlpha: 10 };
++		const plain = azSearch(structuredClone(s), azNet, opt, seedRng(3));
++		const info = azSearch(structuredClone(s), azNet, { ...opt, prune: true }, seedRng(3));
++		assert.equal(plain.policyVisits, undefined);
++		assert.deepEqual(info.visits, plain.visits);
++		assert.deepEqual(JSON.stringify(info.step), JSON.stringify(plain.step));
++		const pv = info.policyVisits ?? [];
++		const best = info.steps.findIndex((st) => JSON.stringify(st) === JSON.stringify(info.step));
++		assert.equal(pv[best], info.visits[best]);
++		pv.forEach((v, i) => assert.ok(v >= 0 && v <= (info.visits[i] as number)));
++		pruned += info.visits.reduce((a, b) => a + b, 0) - pv.reduce((a, b) => a + b, 0);
++	}
++	assert.ok(pruned > 0);
++});
++
+ test("az search plays whole games to the end", () => {
+ 	for (let g = 0; g < 2; g++) {
+ 		const s = newGame(4, 61000 + g);
+--- a/engine/tools/relabel.ts
++++ b/engine/tools/relabel.ts
+@@ -4,6 +4,7 @@
+ // search is recorded in its own record set, so the sets hold the same positions in the same
+ // order and differ only in their policy targets (and q):
+ //   a200n  --sims-a with root noise (the self-play training label)
++//   p200n  the same search's visits after policy target pruning (az prune=1)
+ //   c200   --sims-a without noise
+ //   b800   --sims-b without noise (the deeper teacher)
+ // and, on a further share (--repeat-prob) of the labelled positions, two more searches of
+@@ -26,7 +27,7 @@
+ import { type RngState, nextU32, seedRng } from "../src/rng.ts";
+ import { RecordWriter } from "./records.ts";
+ 
+-const SETS = ["a200n", "c200", "b800", "r200a", "r200b", "r800a", "r800b"] as const;
++const SETS = ["a200n", "p200n", "c200", "b800", "r200a", "r200b", "r800a", "r800b"] as const;
+ type SetName = (typeof SETS)[number];
+ 
+ interface Job {
+@@ -86,7 +87,7 @@
+ 	const ps = new Players();
+ 	const az = (sims: number, noise: number) => `az:w=${job.w},sims=${sims},c=${job.c}` + (noise > 0 ? `,noise=${noise}` : "");
+ 	const fast = ps.player(az(job.fast, 0));
+-	const a200n = ps.player(az(job.simsA, job.noise));
++	const a200n = ps.player(az(job.simsA, job.noise) + ",prune=1");
+ 	const a200 = ps.player(az(job.simsA, 0));
+ 	const b800 = ps.player(az(job.simsB, 0));
+ 	return { nets: ps.nets, ext: netExt(job.w), fast, a200n, a200, b800 };
+@@ -120,6 +121,7 @@
+ 			const c = (yield* search(ps.a200, s, rng)) as NonNullable<typeof info>;
+ 			const b = (yield* search(ps.b800, s, rng)) as NonNullable<typeof info>;
+ 			wr.a200n.add(s, me, info.steps, info.visits, info.rootValue);
++			wr.p200n.add(s, me, info.steps, info.policyVisits ?? info.visits, info.rootValue);
+ 			wr.c200.add(s, me, c.steps, c.visits, c.rootValue);
+ 			wr.b800.add(s, me, b.steps, b.visits, b.rootValue);
+ 			labelled++;

@@ -1,0 +1,388 @@
+diff --git a/ai/infer_server.py b/ai/infer_server.py
+index 37b89d7..54fd836 100644
+--- a/ai/infer_server.py
++++ b/ai/infer_server.py
+@@ -59,6 +59,7 @@ class Graphed:
+     def __init__(self, m, size, half):
+         self.m, self.size, self.half = m, size, half
+         self.graphs = {}
++        self.pinned = {}
+ 
+     def _forward(self, hin):
+         x = hin if self.half else hin.float()
+@@ -77,6 +78,29 @@ class Graphed:
+             out = self._forward(hin)
+         self.graphs[b] = (g, hin, out)
+ 
++    def launch(self, obs):
++        """--one-sync: queues the copy in, the graph and the copy out (through pinned host buffers)
++        without waiting; the caller synchronizes once for all networks of a batch, then reads the
++        returned host tensor. Falls back to the waiting call above the largest bucket."""
++        n = len(obs)
++        b = next((x for x in self.BUCKETS if x >= n), None)
++        if b is None:
++            return torch.from_numpy(self(obs))
++        with torch.inference_mode():
++            if b not in self.graphs:
++                self._capture(b)
++            if b not in self.pinned:
++                out = self.graphs[b][2]
++                self.pinned[b] = (torch.empty((b, self.size), dtype=torch.float16, pin_memory=True),
++                                  torch.empty(tuple(out.shape), dtype=out.dtype, pin_memory=True))
++            g, hin, out = self.graphs[b]
++            pin_in, pin_out = self.pinned[b]
++            pin_in[:n].copy_(torch.from_numpy(obs))
++            hin[:n].copy_(pin_in[:n], non_blocking=True)
++            g.replay()
++            pin_out[:n].copy_(out[:n], non_blocking=True)
++            return pin_out[:n]
++
+     def __call__(self, obs):
+         """obs: f16 numpy [n, size] -> float32 numpy [n, P + 8]"""
+         n = len(obs)
+@@ -93,8 +117,9 @@ class Graphed:
+ 
+ 
+ class Server:
+-    def __init__(self, half, graphs=True, evict_after=0.0):
++    def __init__(self, half, graphs=True, evict_after=0.0, one_sync=False):
+         self.device = "cuda" if torch.cuda.is_available() else "cpu"
++        self.one_sync = one_sync
+         self.half = half and self.device == "cuda"
+         self.use_graphs = graphs and self.device == "cuda"
+         self.graphed = {}
+@@ -198,6 +223,33 @@ class Server:
+                 groups.setdefault(id(j[1]), []).append(j)
+             answers = {}
+             tp = tg = 0.0
++            if self.one_sync and self.use_graphs:
++                # every network's pass queued first, one wait for all of them
++                launched = []
++                for group in groups.values():
++                    ta = time.perf_counter()
++                    m = group[0][1]
++                    obs = np.concatenate([j[2] for j in group]) if len(group) > 1 else group[0][2]
++                    tb = time.perf_counter()
++                    gm = self.graphed.get(id(m))
++                    if gm is None or gm.m is not m:
++                        gm = self.graphed[id(m)] = Graphed(m, obs.shape[1], self.half)
++                    launched.append((group, gm.launch(obs)))
++                    tp += tb - ta
++                    tg += time.perf_counter() - tb
++                tb = time.perf_counter()
++                torch.cuda.current_stream().synchronize()
++                for group, t in launched:
++                    y = t.numpy()
++                    p_size = y.shape[1] - 8
++                    outs = [y[:, :p_size], y[:, p_size : p_size + 4], y[:, p_size + 4 :]]
++                    at = 0
++                    for j in group:
++                        n = len(j[2])
++                        answers[id(j)] = [o[at : at + n] for o in outs]
++                        at += n
++                tg += time.perf_counter() - tb
++                groups = {}
+             with torch.inference_mode():
+                 for group in groups.values():
+                     ta = time.perf_counter()
+@@ -257,8 +309,10 @@ def main():
+     ap.add_argument("--no-graphs", action="store_true", help="eager PyTorch instead of CUDA graphs (the old server)")
+     ap.add_argument("--evict-after", type=float, default=0,
+                     help="drop a network (and its CUDA graphs) no connection has used for this many seconds (0: keep all)")
++    ap.add_argument("--one-sync", action="store_true",
++                    help="CUDA graphs: queue every network's pass of a batch, then wait once (pinned host buffers)")
+     args = ap.parse_args()
+-    server = Server(args.half, graphs=not args.no_graphs, evict_after=args.evict_after)
++    server = Server(args.half, graphs=not args.no_graphs, evict_after=args.evict_after, one_sync=args.one_sync)
+     threading.Thread(target=server.gpu_loop, daemon=True).start()
+     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+     sock.bind(("127.0.0.1", args.port))
+diff --git a/engine-rs/src/bin/selfplay.rs b/engine-rs/src/bin/selfplay.rs
+index 4d0b119..734c332 100644
+--- a/engine-rs/src/bin/selfplay.rs
++++ b/engine-rs/src/bin/selfplay.rs
+@@ -10,7 +10,7 @@
+ 
+ use brass::json;
+ use brass::records::RecordWriter;
+-use brass::selfplay::{fake_eval, js_num, json_str, GameStat, GameTask, GpuClient, Job, Player, Seats, TaskNext};
++use brass::selfplay::{fake_eval, js_num, json_str, GameStat, GameTask, GpuClient, Hub, Job, Player, Seats, TaskNext};
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+@@ -41,6 +41,8 @@ struct Args {
+ 	league_seats: usize,
+ 	league_weights: Option<Vec<f64>>,
+ 	parallel: usize,
++	// --merge N: N hub threads merge all worker threads' requests (0: each thread talks to the server)
++	merge: usize,
+ 	mode: Mode,
+ }
+ 
+@@ -93,6 +95,7 @@ fn parse_args() -> Args {
+ 		league_seats: get("league-seats", "0").parse().unwrap(),
+ 		league_weights,
+ 		parallel: get("parallel", "64").parse().unwrap(),
++		merge: get("merge", "0").parse().unwrap(),
+ 		mode,
+ 	}
+ }
+@@ -136,7 +139,8 @@ fn report(out: &Path, chunk: usize, ext: u8, games: Vec<Option<(RecordWriter, Ga
+ 	stats.len()
+ }
+ 
+-fn run_worker(jobs: Vec<Job>, seats: Seats, nets: Vec<String>, mode: Mode, parallel: usize, out: PathBuf, done: Arc<Mutex<usize>>, t0: Instant, total_chunks: usize) {
++#[allow(clippy::too_many_arguments)]
++fn run_worker(jobs: Vec<Job>, seats: Seats, nets: Vec<String>, mode: Mode, parallel: usize, hub: Option<Arc<Hub>>, out: PathBuf, done: Arc<Mutex<usize>>, t0: Instant, total_chunks: usize) {
+ 	if jobs.is_empty() {
+ 		return;
+ 	}
+@@ -174,7 +178,10 @@ fn run_worker(jobs: Vec<Job>, seats: Seats, nets: Vec<String>, mode: Mode, paral
+ 			}
+ 		}
+ 		Mode::Gpu(port) => {
+-			let mut client = GpuClient::open(port, &nets).expect("inference server");
++			let mut client = match &hub {
++				Some(h) => GpuClient::shared(h),
++				None => GpuClient::open(port, &nets).expect("inference server"),
++			};
+ 			struct Slot {
+ 				j: usize,
+ 				task: GameTask,
+@@ -285,8 +292,13 @@ fn main() {
+ 	std::fs::create_dir_all(&args.out).expect("create --out");
+ 	let n_chunks = args.games.div_ceil(args.chunk);
+ 	let (nets, full, fast, league) = players(&args);
++	let hub = match args.mode {
++		Mode::Gpu(port) if args.merge > 0 => Some(Hub::start(port, &nets, args.merge).expect("inference server")),
++		_ => None,
++	};
+ 	let ext = match args.mode {
+ 		Mode::Fake(e) => e,
++		Mode::Gpu(_) if hub.is_some() => hub.as_ref().unwrap().ext[full.net],
+ 		Mode::Gpu(port) => {
+ 			let c = GpuClient::open(port, &nets).expect("inference server");
+ 			c.ext[full.net]
+@@ -321,7 +333,8 @@ fn main() {
+ 		let seats = Seats { full, fast, league: league.clone(), ext };
+ 		let (nets, mode, out, done) = (nets.clone(), args.mode.clone(), args.out.clone(), done.clone());
+ 		let parallel = args.parallel;
+-		handles.push(std::thread::spawn(move || run_worker(mine, seats, nets, mode, parallel, out, done, t0, total)));
++		let hub = hub.clone();
++		handles.push(std::thread::spawn(move || run_worker(mine, seats, nets, mode, parallel, hub, out, done, t0, total)));
+ 	}
+ 	for h in handles {
+ 		h.join().expect("worker panicked");
+diff --git a/engine-rs/src/selfplay.rs b/engine-rs/src/selfplay.rs
+index 596607c..00d3f2d 100644
+--- a/engine-rs/src/selfplay.rs
++++ b/engine-rs/src/selfplay.rs
+@@ -8,9 +8,10 @@ use crate::game::{new_game, State, Step, MAX_P};
+ use crate::observation::{encode_into, obs_size};
+ use crate::records::{f32_to_f16, RecordWriter};
+ use crate::rng::{next_u32, seed_rng, Rng};
+-use std::collections::HashMap;
++use std::collections::{HashMap, VecDeque};
+ use std::io::{Read, Write};
+ use std::net::TcpStream;
++use std::sync::{mpsc, Arc, Mutex};
+ 
+ // An az:... agent spec (same keys as engine/tools/agents.ts: w, sims, c, noise, noiseFrac, fpu, score).
+ pub struct Spec {
+@@ -343,17 +344,128 @@ pub fn fake_eval(s: &State, ext: u8) -> Evaluation {
+ }
+ 
+ pub struct GpuClient {
+-	sock: TcpStream,
++	conn: Conn,
+ 	// observation layout level per network (from its input size)
+ 	pub ext: Vec<u8>,
+ 	buf: Vec<u8>,
+ }
+ 
++enum Conn {
++	Direct(TcpStream),
++	// --merge: requests go through the process's Hub; answers come back on one channel per request
++	Hub(mpsc::Sender<HubReq>, VecDeque<mpsc::Receiver<Vec<u8>>>),
++}
++
++struct HubReq {
++	net: usize,
++	count: usize,
++	obs: Vec<u8>,
++	reply: mpsc::Sender<Vec<u8>>,
++}
++
++// --merge: one or two hub threads, each with its own server connection, take every request the
++// worker threads have waiting, send one request per network for all of them and hand each worker
++// its rows. The server then sees ~one request per network per batch instead of one per lane and
++// network (~22 small ones), which is where its Python time went. Answers are the same rows the
++// direct path gets; only the batch composition differs (as between any two runs).
++pub struct Hub {
++	tx: Mutex<mpsc::Sender<HubReq>>,
++	pub ext: Vec<u8>,
++}
++
++impl Hub {
++	pub fn start(port: u16, nets: &[String], threads: usize) -> std::io::Result<Arc<Hub>> {
++		let (tx, rx) = mpsc::channel::<HubReq>();
++		let rx = Arc::new(Mutex::new(rx));
++		let mut ext = Vec::new();
++		for _ in 0..threads.max(1) {
++			let mut c = GpuClient::open(port, nets)?;
++			ext = c.ext.clone();
++			let rx = rx.clone();
++			std::thread::spawn(move || {
++				loop {
++					// take the batch while holding the receiver, so two hub threads alternate
++					let batch: Vec<HubReq> = {
++						let r = rx.lock().unwrap();
++						let Ok(first) = r.recv() else { return };
++						let mut b = vec![first];
++						while let Ok(x) = r.try_recv() {
++							b.push(x);
++						}
++						b
++					};
++					if c.hub_round(batch).is_err() {
++						return;
++					}
++				}
++			});
++		}
++		Ok(Arc::new(Hub { tx: Mutex::new(tx), ext }))
++	}
++}
++
+ impl GpuClient {
++	pub fn shared(hub: &Hub) -> GpuClient {
++		GpuClient { conn: Conn::Hub(hub.tx.lock().unwrap().clone(), VecDeque::new()), ext: hub.ext.clone(), buf: Vec::new() }
++	}
++
++	fn sock(&mut self) -> &mut TcpStream {
++		match &mut self.conn {
++			Conn::Direct(s) => s,
++			Conn::Hub(..) => unreachable!("hub clients have no socket"),
++		}
++	}
++
++	// One hub round: one request per network (in order of first appearance), then the answers
++	// split back by request.
++	fn hub_round(&mut self, batch: Vec<HubReq>) -> std::io::Result<()> {
++		let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
++		for (i, r) in batch.iter().enumerate() {
++			match groups.iter_mut().find(|(n, _)| *n == r.net) {
++				Some((_, v)) => v.push(i),
++				None => groups.push((r.net, vec![i])),
++			}
++		}
++		for (net, idx) in &groups {
++			let count: usize = idx.iter().map(|&i| batch[i].count).sum();
++			let bytes: usize = idx.iter().map(|&i| batch[i].obs.len()).sum();
++			let mut v = Vec::with_capacity(12 + bytes);
++			v.extend_from_slice(&((8 + bytes) as u32).to_le_bytes());
++			v.extend_from_slice(&(*net as u32).to_le_bytes());
++			v.extend_from_slice(&(count as u32).to_le_bytes());
++			for &i in idx {
++				v.extend_from_slice(&batch[i].obs);
++			}
++			self.sock().write_all(&v)?;
++		}
++		for (_, idx) in &groups {
++			let frame = self.recv_frame()?;
++			let total = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
++			let body = &frame[4..];
++			if body.len() != total * (POLICY_SIZE + 8) * 4 {
++				return Err(std::io::Error::other("bad answer from the inference server"));
++			}
++			let (pol, rest) = body.split_at(total * POLICY_SIZE * 4);
++			let (val, aux) = rest.split_at(total * 16);
++			let mut at = 0;
++			for &i in idx {
++				let k = batch[i].count;
++				let mut a = Vec::with_capacity(4 + k * (POLICY_SIZE + 8) * 4);
++				a.extend_from_slice(&(k as u32).to_le_bytes());
++				a.extend_from_slice(&pol[at * POLICY_SIZE * 4..(at + k) * POLICY_SIZE * 4]);
++				a.extend_from_slice(&val[at * 16..(at + k) * 16]);
++				a.extend_from_slice(&aux[at * 16..(at + k) * 16]);
++				let _ = batch[i].reply.send(a);
++				at += k;
++			}
++		}
++		Ok(())
++	}
++
+ 	pub fn open(port: u16, nets: &[String]) -> std::io::Result<GpuClient> {
+ 		let sock = TcpStream::connect(("127.0.0.1", port))?;
+ 		sock.set_nodelay(true)?;
+-		let mut c = GpuClient { sock, ext: Vec::new(), buf: Vec::new() };
++		let mut c = GpuClient { conn: Conn::Direct(sock), ext: Vec::new(), buf: Vec::new() };
+ 		let hello = format!("{{\"nets\":[{}]}}", nets.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","));
+ 		c.send_frame(hello.as_bytes())?;
+ 		let answer = c.recv_frame()?;
+@@ -377,15 +489,15 @@ impl GpuClient {
+ 		let mut v = Vec::with_capacity(4 + payload.len());
+ 		v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+ 		v.extend_from_slice(payload);
+-		self.sock.write_all(&v)
++		self.sock().write_all(&v)
+ 	}
+ 
+ 	fn recv_frame(&mut self) -> std::io::Result<Vec<u8>> {
+ 		let mut head = [0u8; 4];
+-		self.sock.read_exact(&mut head)?;
++		self.sock().read_exact(&mut head)?;
+ 		let n = u32::from_le_bytes(head) as usize;
+ 		let mut v = vec![0u8; n];
+-		self.sock.read_exact(&mut v)?;
++		self.sock().read_exact(&mut v)?;
+ 		Ok(v)
+ 	}
+ 
+@@ -394,10 +506,13 @@ impl GpuClient {
+ 		let ext = self.ext[net];
+ 		let size = obs_size(ext);
+ 		let count = states.len();
++		let hub = matches!(self.conn, Conn::Hub(..));
+ 		self.buf.clear();
+-		self.buf.extend_from_slice(&((8 + count * size * 2) as u32).to_le_bytes());
+-		self.buf.extend_from_slice(&(net as u32).to_le_bytes());
+-		self.buf.extend_from_slice(&(count as u32).to_le_bytes());
++		if !hub {
++			self.buf.extend_from_slice(&((8 + count * size * 2) as u32).to_le_bytes());
++			self.buf.extend_from_slice(&(net as u32).to_le_bytes());
++			self.buf.extend_from_slice(&(count as u32).to_le_bytes());
++		}
+ 		let mut obs = vec![0f32; size];
+ 		for s in states {
+ 			encode_into(s, s.to_move(), ext, &mut obs);
+@@ -405,15 +520,24 @@ impl GpuClient {
+ 				self.buf.extend_from_slice(&f32_to_f16(x).to_le_bytes());
+ 			}
+ 		}
+-		let buf = std::mem::take(&mut self.buf);
+-		let r = self.sock.write_all(&buf);
+-		self.buf = buf;
+-		r
++		match &mut self.conn {
++			Conn::Direct(sock) => sock.write_all(&self.buf),
++			Conn::Hub(tx, waiting) => {
++				let (reply, rx) = mpsc::channel();
++				waiting.push_back(rx);
++				tx.send(HubReq { net, count, obs: self.buf.clone(), reply }).map_err(|_| std::io::Error::other("hub stopped"))
++			}
++		}
+ 	}
+ 
+ 	// Receives the answer to the oldest request: one Evaluation per state.
+ 	pub fn recv(&mut self, states: &[&State]) -> std::io::Result<Vec<Evaluation>> {
+-		let frame = self.recv_frame()?;
++		let frame = if let Conn::Hub(_, waiting) = &mut self.conn {
++			let rx = waiting.pop_front().ok_or_else(|| std::io::Error::other("no request waiting"))?;
++			rx.recv().map_err(|_| std::io::Error::other("hub stopped"))?
++		} else {
++			self.recv_frame()?
++		};
+ 		let count = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+ 		let bytes = &frame[4..];
+ 		if count != states.len() || bytes.len() != count * (POLICY_SIZE + 8) * 4 {

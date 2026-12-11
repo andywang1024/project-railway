@@ -1,0 +1,256 @@
+diff --git a/ai/entity_net.py b/ai/entity_net.py
+index 1f7eefe..4b8d878 100644
+--- a/ai/entity_net.py
++++ b/ai/entity_net.py
+@@ -159,6 +159,7 @@ class EntityNet(nn.Module):
+         parts.append(self.proj["cards"](x[:, cs : cs + 3 * nc].reshape(B, 3, nc).transpose(1, 2)))
+         return torch.cat(parts, 1) + self.embed
+ 
++    keep_pooled = False  # set by train.py --opp-weight (training only)
+     chunk = 1024  # rows per encoder pass (GPU memory peak; 8 GB cards spill to host memory above it)
+ 
+     def encode(self, h):
+@@ -180,6 +181,9 @@ class EntityNet(nn.Module):
+             h = torch.cat([self.encode(t[i : i + self.chunk]) for i in range(0, len(t), self.chunk)]) if len(t) > self.chunk else self.encode(t)
+             h = self.norm(h)
+             pooled = F.relu(self.trunk(torch.cat([h[:, 0], h.mean(1)], 1)))
++            if self.keep_pooled:
++                # train.py --opp-weight: the opponent-policy head reads the same pooled vector
++                self.last_pooled = pooled.float()
+             p = self.policy(pooled)
+             if self.entity_policy:
+                 # compact token order: class, global, 27 locations, 39 links, 4 players
+diff --git a/ai/train.py b/ai/train.py
+index 69d41ee..ebee3d0 100644
+--- a/ai/train.py
++++ b/ai/train.py
+@@ -29,6 +29,32 @@ import records
+ 
+ 
+ Q_WEIGHT = 0.5
++# --opp-weight (2026-11-26, KataGo / DinoBoard opponent-policy auxiliary head): a training-only
++# linear head on the pooled vector predicts the next opponent decision's search visit shares.
++# Never saved into the weights file, so inference is unchanged.
++OPP_HEAD = None
++OPP_WEIGHT = 0.0
++# --ema DECAY (2026-11-26): a copy of the network whose weights follow the trained ones as an
++# exponential moving average; written to --ema-out (the raw weights still go to --out).
++EMA = None
++
++
++def opponent_targets(r):
++    """For each sample, the index of the next opponent decision of the same game when that decision
++    is a policy sample, else -1. The mover is not stored; consecutive samples of one mover share the
++    same seat-rotated margin row (aux), so a change of game or of aux marks a new mover (four distinct
++    final margins never map to themselves under a non-trivial rotation). Samples of a game are
++    contiguous and in play order (engine-rs records.rs finish_game); league seats are not recorded,
++    so with league games the next recorded mover can be one seat further on."""
++    n = len(r.game)
++    new_block = np.ones(n, bool)
++    new_block[1:] = (r.game[1:] != r.game[:-1]) | np.any(r.aux[1:] != r.aux[:-1], axis=1)
++    block = np.cumsum(new_block) - 1
++    first = np.nonzero(new_block)[0]  # first sample of each block
++    nxt = np.full(len(first), -1, np.int64)
++    same_game = r.game[first[1:]] == r.game[first[:-1]]
++    nxt[:-1] = np.where(same_game & (r.n_legal[first[1:]] > 0), first[1:], -1)
++    return nxt[block]
+ 
+ 
+ def to_device(r, device, obs_limit=2.5e9, pin=True):
+@@ -73,17 +99,13 @@ def obs_rows(d, idx):
+     return obs[idx.cpu()].to(idx.device, non_blocking=True).float()
+ 
+ 
+-def batch_losses(model, d, idx, vidx=None):
+-    """Losses on the policy samples idx; with vidx (value-only samples) the value and
+-    auxiliary losses average over both."""
+-    x = obs_rows(d, idx if vidx is None else torch.cat([idx, vidx]))
+-    plog, vlog, aux = model(x)
+-    if vidx is not None:
+-        lv2, la2 = value_losses(d, vidx, vlog[len(idx) :], aux[len(idx) :])
+-        plog, vlog, aux = plog[: len(idx)], vlog[: len(idx)], aux[: len(idx)]
++def step_cross_entropy(plog, d, idx):
++    """Policy cross-entropy of the logits plog (one row per sample) against the visit shares of the
++    policy samples idx (a step's logit is the sum of its token logits); also returns the target
++    entropy and whether the top step matches."""
+     L = d["n_legal"][idx]
+     lmax = int(L.max())
+-    ar = torch.arange(lmax, device=x.device)
++    ar = torch.arange(lmax, device=plog.device)
+     mask = ar[None, :] < L[:, None]
+     pos = torch.where(mask, d["start"][idx, None] + ar[None, :], torch.zeros_like(mask, dtype=torch.long))
+     tok = d["tokens"][pos].long()  # [B, lmax, maxTokens]
+@@ -91,14 +113,41 @@ def batch_losses(model, d, idx, vidx=None):
+     step_logit = padded.gather(1, tok.flatten(1)).view(tok.shape).sum(-1)
+     step_logit = step_logit.masked_fill(~mask, -1e9)
+     logp = F.log_softmax(step_logit, 1)
+-    target = torch.where(mask, d["policy"][pos], torch.zeros((), device=x.device))
++    target = torch.where(mask, d["policy"][pos], torch.zeros((), device=plog.device))
+     lp = -(target * logp).sum(1)
+     ent = -(target * torch.log(target.clamp_min(1e-12))).sum(1)
+     top1 = (step_logit.argmax(1) == target.argmax(1)).float()
++    return lp, ent, top1
++
++
++def opponent_loss(model, d, rows):
++    """--opp-weight: mean cross-entropy of the opponent head on the samples rows (all rows of the last
++    forward pass, in order) that have a next opponent policy sample; 0 without the head."""
++    if OPP_HEAD is None:
++        return torch.zeros((), device=rows.device)
++    j = d["opp"][rows]
++    has = j >= 0
++    if not bool(has.any()):
++        return torch.zeros((), device=rows.device)
++    lo, _, _ = step_cross_entropy(OPP_HEAD(model.last_pooled[has]), d, j[has])
++    return lo.mean()
++
++
++def batch_losses(model, d, idx, vidx=None):
++    """Losses on the policy samples idx; with vidx (value-only samples) the value and
++    auxiliary losses average over both (and the opponent loss, which any sample can carry)."""
++    rows = idx if vidx is None else torch.cat([idx, vidx])
++    x = obs_rows(d, rows)
++    plog, vlog, aux = model(x)
++    lo = opponent_loss(model, d, rows)
++    if vidx is not None:
++        lv2, la2 = value_losses(d, vidx, vlog[len(idx) :], aux[len(idx) :])
++        plog, vlog, aux = plog[: len(idx)], vlog[: len(idx)], aux[: len(idx)]
++    lp, ent, top1 = step_cross_entropy(plog, d, idx)
+     lv, la = value_losses(d, idx, vlog, aux)
+     if vidx is not None:
+         lv, la = torch.cat([lv, lv2]), torch.cat([la, la2])
+-    return lp.mean(), lv.mean(), la.mean(), (lp - ent).mean(), top1.mean()
++    return lp.mean(), lv.mean(), la.mean(), (lp - ent).mean(), top1.mean(), lo
+ 
+ 
+ def evaluate_value(model, d, idx, batch):
+@@ -118,14 +167,17 @@ def evaluate_value(model, d, idx, batch):
+ 
+ def evaluate(model, d, idx, batch):
+     model.eval()
+-    sums = np.zeros(5)
++    sums = np.zeros(6)
+     with torch.no_grad():
+         for i in range(0, len(idx), batch):
+             part = idx[i : i + batch]
+             sums += np.array([float(v) for v in batch_losses(model, d, part)]) * len(part)
+     model.train()
+-    p, v, a, kl, top1 = sums / max(1, len(idx))
+-    return {"policy": p, "value": v, "aux": a, "policyKL": kl, "top1": top1}
++    p, v, a, kl, top1, lo = sums / max(1, len(idx))
++    m = {"policy": p, "value": v, "aux": a, "policyKL": kl, "top1": top1}
++    if OPP_HEAD is not None:
++        m["opp"] = lo
++    return m
+ 
+ 
+ def prepare(dirs, args, device):
+@@ -145,18 +197,29 @@ def prepare(dirs, args, device):
+     used = f", {vb} per step" if s["use_v"] else ", not used"
+     print(f"{int(has_policy.sum())} samples ({len(s['train_idx'])} train / {len(s['val_idx'])} validation) + {int((~has_policy).sum())} value-only "
+           f"({len(s['vtrain_idx'])} / {len(s['vval_idx'])}{used}) from {len(np.unique(games))} games, device {device}", flush=True)
++    if args.opp_weight > 0:
++        opp = opponent_targets(r)
++        s["d"]["opp"] = torch.from_numpy(opp).to(device)
++        print(f"opponent targets: {float((opp >= 0)[has_policy].mean()):.3f} of policy samples, "
++              f"{float((opp >= 0)[~has_policy].mean()) if (~has_policy).any() else 0:.3f} of value-only samples", flush=True)
+     return r, s
+ 
+ 
+ def train_step(model, opt, s, args, device):
+     idx = s["train_idx"][torch.randint(len(s["train_idx"]), (args.batch,), device=device)]
+     vidx = s["vtrain_idx"][torch.randint(len(s["vtrain_idx"]), (s["value_batch"],), device=device)] if s["use_v"] else None
+-    lp, lv, la, _, _ = batch_losses(model, s["d"], idx, vidx)
+-    loss = lp + args.value_weight * lv + args.aux_weight * la
++    lp, lv, la, _, _, lo = batch_losses(model, s["d"], idx, vidx)
++    loss = lp + args.value_weight * lv + args.aux_weight * la + OPP_WEIGHT * lo
+     opt.zero_grad(set_to_none=True)
+     loss.backward()
+-    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
++    params = [p for g in opt.param_groups for p in g["params"]]
++    torch.nn.utils.clip_grad_norm_(params, 5.0)
+     opt.step()
++    if EMA is not None:
++        # --ema: exponential moving average of the network's weights after every optimizer step
++        with torch.no_grad():
++            for pe, p in zip(EMA.parameters(), model.parameters()):
++                pe.lerp_(p, 1 - args.ema)
+     return lp, lv
+ 
+ 
+@@ -237,12 +300,23 @@ def main():
+     ap.add_argument("--shard-iters", type=int, default=0,
+                     help="train in shards of about this many data directories, loading one shard at a time (data larger than memory)")
+     ap.add_argument("--no-pin", action="store_true", help="keep large observation sets in ordinary (not pinned) host memory")
++    ap.add_argument("--opp-weight", type=float, default=0.0,
++                    help="weight of the training-only opponent-policy head (next opponent decision's visit shares; entity nets)")
++    ap.add_argument("--ema", type=float, default=0.0, help="also keep an exponential moving average of the weights with this decay per step")
++    ap.add_argument("--ema-out", help="weights file for the --ema average")
+     ap.add_argument("--seed", type=int, default=0)
+     ap.add_argument("--metrics")
+     args = ap.parse_args()
+-
+-    global Q_WEIGHT
++    if (args.opp_weight > 0 or args.ema) and args.shard_iters:
++        raise SystemExit("--opp-weight / --ema are not supported with --shard-iters")
++    if args.opp_weight > 0 and args.arch != "entity":
++        raise SystemExit("--opp-weight needs --arch entity")
++    if bool(args.ema) != bool(args.ema_out):
++        raise SystemExit("--ema and --ema-out go together")
++
++    global Q_WEIGHT, OPP_HEAD, OPP_WEIGHT, EMA
+     Q_WEIGHT = args.q_weight
++    OPP_WEIGHT = args.opp_weight
+     torch.manual_seed(args.seed)
+     device = "cuda" if torch.cuda.is_available() else "cpu"
+     if args.shard_iters:
+@@ -273,8 +347,17 @@ def main():
+             model.load_state_dict(init.state_dict())
+         else:
+             print("init weights have a different architecture, starting fresh")
+-    save = (lambda meta: entity_net.save(model, args.out, h["obsHash"], h["actionVersion"], meta)) if args.arch == "entity" else \
+-        (lambda meta: netlib.save(model, args.out, h["obsHash"], h["actionVersion"], meta))
++    if args.opp_weight > 0:
++        model.keep_pooled = True
++        OPP_HEAD = torch.nn.Linear(model.trunk.out_features, h["policySize"]).to(device)
++    if args.ema:
++        import copy
++
++        EMA = copy.deepcopy(model)
++        EMA.keep_pooled = False
++        EMA.requires_grad_(False)
++    save = (lambda meta, m=model, path=args.out: entity_net.save(m, path, h["obsHash"], h["actionVersion"], meta)) if args.arch == "entity" else \
++        (lambda meta, m=model, path=args.out: netlib.save(m, path, h["obsHash"], h["actionVersion"], meta))
+     if args.shard_iters:
+         after, steps, secs = train_sharded(model, args, device)
+         print("after ", json.dumps({k: round(v, 4) for k, v in after.items()}), f"({secs:.0f}s)")
+@@ -287,7 +370,8 @@ def main():
+         return
+     lr = args.finetune_lr if args.init else args.lr
+     steps = max(1, int(args.epochs * len(train_idx) / args.batch))
+-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.wd)
++    params = list(model.parameters()) + (list(OPP_HEAD.parameters()) if OPP_HEAD is not None else [])
++    opt = torch.optim.AdamW(params, lr=lr, weight_decay=args.wd)
+     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
+ 
+     # early stopping: each game's positions share one outcome, so the value head can
+@@ -337,9 +421,18 @@ def main():
+         "validationValue": after_v,
+     }
+     save(meta)
++    extra = {}
++    if EMA is not None:
++        head, OPP_HEAD = OPP_HEAD, None  # the average has no opponent head
++        ema_m, ema_v = evaluate(EMA, d, val_idx, 4096), evaluate_value(EMA, d, all_val, 4096)
++        OPP_HEAD = head
++        print("ema   ", json.dumps({k: round(v, 4) for k, v in {**ema_m, **ema_v}.items()}))
++        extra = {"ema": args.ema, "emaValidation": ema_m, "emaValidationValue": ema_v}
++        save({**meta, **extra, "averageOf": args.out}, EMA, args.ema_out)
+     if args.metrics:
+         with open(args.metrics, "w", encoding="utf-8") as f:
+-            json.dump({"before": before, "after": after, "beforeValue": before_v, "afterValue": after_v, "seconds": secs, **meta}, f, indent=1)
++            json.dump({"before": before, "after": after, "beforeValue": before_v, "afterValue": after_v, "seconds": secs,
++                       "oppWeight": args.opp_weight, **meta, **extra}, f, indent=1)
+ 
+ 
+ if __name__ == "__main__":
