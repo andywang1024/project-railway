@@ -281,7 +281,7 @@ export interface EntityOutput {
 	aux: Float64Array;
 }
 
-// an optional WebAssembly build (Rust, SIMD; not included here): the encoder layers ~10x faster than the JS loops below
+// the optional WebAssembly build in engine/wasm-net (Rust, SIMD): the encoder layers ~10x faster than the JS loops below
 export interface EntityKernel {
 	memory: { buffer: ArrayBuffer };
 	hPtr: number;

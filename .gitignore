@@ -3,8 +3,10 @@ __pycache__/
 .venv/
 *.log
 .DS_Store
-# training output and network weights (publish weights as release files instead)
+# training output (the released networks are in weights/)
 ai/runs/
 engine/out/
 engine/dist/
 engine-rs/target/
+engine/wasm-net/target/
+engine/wasm-net/Cargo.lock

@@ -2,7 +2,7 @@
 //   node tools/entity-parity.ts <weights.json> <dump.json> [entity_wasm.wasm]
 // The dump comes from a Python script running entity_net in float64 on recorded observations
 // (rows {obs, policy, value, aux}). The JS path (double accumulators) must be within 1e-4, the
-// WebAssembly encoder (float32 SIMD, optional build not included here) within 2e-3.
+// WebAssembly encoder (float32 SIMD, engine/wasm-net) within 2e-3.
 import { readFileSync } from "node:fs";
 import { type EntityJson, type EntityModel, entityForward, loadEntity, useWasm } from "../src/ai/entity.ts";
 

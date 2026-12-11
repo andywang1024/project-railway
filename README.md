@@ -23,6 +23,8 @@ An AlphaZero-style AI for the 4-player board game Brass: Birmingham, trained fro
 | `ai/` | PyTorch 网络（MLP 与实体 Transformer）、训练循环 `loop.py`、GPU 批量推理服务、启动脚本 |
 | `ai/diag/` | 诊断与评测脚本（价值校准、配对检验、测试集打分等） |
 | `ai/docs/` | 规则裁定、动作编码、测试计划、各阶段报告、实验记录和补丁 |
+| `engine/wasm-net/` | 实体 Transformer 编码层的 WebAssembly 版（Rust + SIMD），浏览器里推理用，配合 `engine/src/ai/entity.ts` |
+| `weights/` | 训练好的网络（见下文） |
 
 ## 快速开始
 
@@ -45,7 +47,24 @@ cd ../ai
 python loop.py --help
 ```
 
-训练产物（`ai/runs/`）和网络权重不放在仓库里；权重如果发布，会放在 Releases 页面。
+训练产物（`ai/runs/`）不放在仓库里。
+
+## 训练好的网络
+
+| 文件 | 结构 | 说明 |
+|------|------|------|
+| `weights/main-E-it250.json` | 实体 Transformer（d128 × 4 层） | 最强的一版：它的起点 E4 对打 it1266 已显著占优，之后又逐段变强 |
+| `weights/main-EFD-it1266.json` | 残差 MLP（512 × 4） | MLP 主线的最后一版 |
+
+两个都是 4 人局网络，完全由自对弈训练得到，训练时的搜索设置是 PUCT c = 0.5、分差系数 score = 0.3。
+
+```bash
+# MLP 网络可以直接在 TS 对战场里用，例如对阵启发式 AI：
+cd engine
+node tools/arena.ts --candidate "az:w=../weights/main-EFD-it1266.json,sims=200,c=0.5,score=0.3" --opponents heuristic --games 100
+```
+
+实体 Transformer 在 Python 端用 `ai/net.py` 的 `load()` 加载（自动识别格式），自对弈和对战走 `ai/infer_server.py` 的 GPU 推理；浏览器端用 `engine/src/ai/entity.ts` + `engine/wasm-net`。
 
 ## 许可证
 
